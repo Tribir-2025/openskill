@@ -1,0 +1,28 @@
+# 使用 Node.js 26 和已核对的冻结依赖。配置和证书由部署侧提供。
+# 服务仅监听本机，生产环境由同一网络命名空间中的网关转发。
+services:
+  openskill:
+    image: node:26-bookworm-slim
+    user: "65534:65534"
+    working_dir: /service
+    command: ["node", "src/server.ts"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=48m,mode=1777"]
+    environment:
+      - OPENSKILL_DB_PASSWORD
+      - OPENSKILL_INTROSPECTION_SECRET
+    volumes:
+      - ./src:/service/src:ro
+      - ./catalog:/service/catalog:ro
+      - ./node_modules:/service/node_modules:ro
+      - ./package.json:/service/package.json:ro
+      - ./application.json:/service/application.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "const {listen}=require('./application.json');fetch('http://'+(listen.host==='::1'?'[::1]':listen.host)+':'+listen.port+'/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
