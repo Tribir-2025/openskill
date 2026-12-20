@@ -12,10 +12,36 @@ const missing='请在自己的数据库中选择已有版本'
 const invalid='请核对数据集标识、版本及记录格式'
 const text=(v:unknown)=>typeof v==='string' && v.isWellFormed() && !v.includes('\0')
 
+// 仅题库解析内的完整中文术语定义与账号赋值分开判断。原文仍整包扫描、计算摘要和入库。
+export function datasetContainsSecret(input:unknown):boolean {
+  if(!containsSecret(input))return false
+  const pending:[unknown,string][]=[[input,'']]
+  while(pending.length){
+    const [value,path]=pending.pop()!
+    if(value && typeof value==='object'){
+      for(const [key,child] of Object.entries(value)){
+        const part=Array.isArray(value)?'[]':key
+        if(part.includes('.') || (!Array.isArray(value) && part==='[]'))return true
+        pending.push([child,path+'.'+part])
+      }
+    }else if(typeof value==='string'){
+      const explanation=path==='.records.[].question.explanation' ||
+        path==='.records.[].question.answer_explanation.original_explanation'
+      if(!explanation){
+        if(containsSecret(value))return true
+        continue
+      }
+      const parts=value.split(/(?<=\b(AES|DES|3DES|SM4) )密码：(?=\1 是一种对称加密算法[，。])/u)
+      if(parts.some(part=>containsSecret(part)))return true
+    }
+  }
+  return false
+}
+
 // 私库可保存待补原文。只核对归属、字段及文本类型，正式供题仍由 hostDataset 逐条验收。
 export async function savePrivateDataset(db:Connection,owner:string,input:unknown,at:number) {
   fields(input,['database_id','data_version','author','records'])
-  requireThat(!containsSecret(input),'请移除凭据后再保存',400)
+  requireThat(!datasetContainsSecret(input),'请移除凭据后再保存',400)
   const {database_id,data_version,author,records}=input
   requireThat(author===owner,'请使用当前作者的账号标识')
   requireThat(label(database_id) && label(data_version) && Array.isArray(records),invalid,400)
