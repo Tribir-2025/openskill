@@ -1,0 +1,19 @@
+name: SkillPlus
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 核对提交并验证服务、标准技能及正式包
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          node_bin=$(find "$RUNNER_TOOL_CACHE/node" -type f -path '*/x64/bin/node' | sort -V | tail -1)
+          "${node_bin:-node}" package-skillplus.ts --check

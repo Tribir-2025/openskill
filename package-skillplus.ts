@@ -1,6 +1,6 @@
 import {execFileSync} from 'node:child_process'
 import {createHash,randomUUID} from 'node:crypto'
-import {renameSync,writeFileSync} from 'node:fs'
+import {readFileSync,renameSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 
 const root=import.meta.dirname
@@ -11,8 +11,8 @@ const files=[
 ]
 const git=(...args:string[])=>execFileSync('git',args,{cwd:root,env:{...process.env,TZ:'UTC'}})
 const args=process.argv.slice(2)
-if(args.length>1 || (args.length===1 && args[0]!=='--release')){
-  throw new Error('用法为 node package-skillplus.ts [--release]')
+if(args.length>1 || (args.length===1 && !['--release','--check'].includes(args[0]))){
+  throw new Error('用法为 node package-skillplus.ts [--release|--check]')
 }
 const commit=git('rev-parse','--verify','HEAD^{commit}').toString().trim()
 function verifyHead(){
@@ -20,7 +20,7 @@ function verifyHead(){
      git('rev-parse','HEAD').toString().trim()!==commit){
     throw new Error('技能目录存在未提交的修改或版本已变化，请核对后重新打包')
   }
-  if(args.length){
+  if(args[0]==='--release'){
     const main=git('ls-remote','--exit-code','https://github.com/Tribir-2025/openskill.git','refs/heads/main')
     if(main.toString().trim()!==commit+'\trefs/heads/main') throw new Error('正式发布须使用最新 main 提交')
   }
@@ -43,7 +43,18 @@ const sha256=createHash('sha256').update(archive).digest('hex')
 verifyHead()
 if(args.length && (!git('show','HEAD:skillplus.zip').equals(archive) ||
     git('show','HEAD:skillplus.zip.sha256').toString()!==sha256+'  skillplus.zip\n')){
-  throw new Error('main 上的发布包与技能文件不一致，请重新打包提交')
+  throw new Error('提交中的发布包与技能文件不一致，请重新打包提交')
+}
+if(args.length){
+  if(!readFileSync(join(root,'skillplus.zip')).equals(archive) ||
+     readFileSync(join(root,'skillplus.zip.sha256'),'utf8')!==sha256+'  skillplus.zip\n')
+    throw Error('工作目录的 ZIP 或摘要与当前技能不一致')
+  // ZIP 与源码逐字节一致后，再用同版客户端调用已注册的服务处理器。
+  execFileSync(process.execPath,['--test','test/skillplus-contract.test.ts','test/catalog.test.ts',
+    'test/binding.test.ts','test/assist.test.ts'],{cwd:root,stdio:'inherit'})
+  verifyHead()
+  console.log('SkillPlus 契约与发布包核对通过',commit,sha256)
+  process.exit(0)
 }
 const output=join(root,'skillplus.zip')
 const temp=output+'.'+randomUUID()+'.tmp'

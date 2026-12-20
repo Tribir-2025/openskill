@@ -106,3 +106,5 @@ curl -fsS 'http://127.0.0.1:8780/v1/catalog?channel=public&app=web&purpose=learn
 在部署目录的 application.json 配置 integration.channel 和 integration.proofIssuer，后者只允许指定的可信应用提交学习证明。按批准的目录标识在 integration.publishers 配置发布者。未配置的预留条目不允许发布。升级时先核对渠道、签发方和作者映射，再切换服务。请勿将实际部署配置提交到仓库。
 
 Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工具时只接受 config.json 中指定的发布者，默认使用 OpenSkill。可用只读挂载提供本地设置。
+
+每次推送和拉取请求都会运行 `node package-skillplus.ts --check`。检查对照已提交的技能源码、ZIP 和 SHA-256，验证客户端与服务端的目录、下载、宿主路径和绑定契约。发布时 `--release` 还会确认当前提交是远端 main。两个检查均只读。接口变更需同时完成整套测试和真实宿主联验。
