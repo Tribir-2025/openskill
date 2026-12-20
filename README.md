@@ -30,6 +30,10 @@ node scripts/skillplus.ts download teacher.math --origin https://catalog.example
 
 `download` 返回技能正文和本次审核标识。检查来源、发布者、内容及权限后，再按[安装与更新指南](.agents/skills/skillplus/SKILL.md)操作。安装技能不会自动获取关联数据库的访问权。受信应用使用同包的 [Python 宿主接口](.agents/skills/skillplus/references/host.md)，个人命令无需应用密钥。
 
+### 向已有库补题
+
+用 `data-mine` 和 `data-reuse` 核对作者及原版本。离线打包加 `--base-file`，用 `data-append` 上传已核对的增量。网络中断后以原参数续传，全部分片核齐后只产生一个待扫描版本。原课程继续使用已批准的版本。详见[补题、取消与恢复](.agents/skills/skillplus/references/share.md#向已有库补充数据)。
+
 ## 服务能力
 
 | 使用场景 | 服务提供的能力 |

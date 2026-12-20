@@ -249,11 +249,15 @@ async function trial(read:boolean,origin:string,raw:string,send:typeof fetch){
 
 export async function run(args:string[],send:typeof fetch=fetch){
   const {positionals,values:v}=parseArgs({args,allowPositionals:true,strict:true,options:{
+    base:{type:'string'},'base-digest':{type:'string'},'base-file':{type:'string'},
     datasets:{type:'boolean'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
     limit:{type:'string',default:'20'},channel:{type:'string',default:'public'},
     app:{type:'string',default:'web'},purpose:{type:'string',default:'learn'}
   }})
   const [cmd,id]=positionals
+  check(v['base-file']===undefined || cmd==='pack','仅 pack 可指定原库回执文件')
+  check((v.base===undefined && v['base-digest']===undefined) || ['data-append','data-cancel'].includes(cmd),
+    '请使用 data-append 向原库追加，或用 data-cancel 取消暂存')
   if(cmd==='guest-inspect'||cmd==='guest-read'){
     check(positionals.length===2 && v.profile===undefined,'请提供试读查询参数，不要附带登录会话。')
     return trial(cmd==='guest-read',originOf(v.origin),id,send)
@@ -269,10 +273,10 @@ export async function run(args:string[],send:typeof fetch=fetch){
   }
   if(cmd==='pack'){
     check(positionals.length===2,'请指定脱敏后的整理稿')
-    return exportDraft(id,v.root)
+    return exportDraft(id,v.root,v['base-file'])
   }
   if(['account','login','logout','mine','reuse','save','submit','withdraw',
-    'data-save','data-submit','data-withdraw','data-reuse','data-mine'].includes(cmd)){
+    'data-save','data-append','data-cancel','data-select','data-discard','data-submit','data-withdraw','data-reuse','data-mine'].includes(cmd)){
     const origin=originOf(v.origin)
     check(positionals.length<=2,'请核对操作参数')
     if(cmd==='login'){
@@ -295,14 +299,24 @@ export async function run(args:string[],send:typeof fetch=fetch){
     if(cmd==='data-withdraw')return account.withdrawData(id)
     if(cmd==='data-mine')return account.datasets(v.cursor)
     if(cmd==='data-reuse')return account.data(id)
-    await account.allow(cmd==='save'?'library:write':'dataset:write')
+    if(cmd==='data-select'||cmd==='data-discard')return account.manageAppend(id,v.reviewed??'',cmd==='data-select'?'select':'discard')
+    const append=cmd==='data-append'||cmd==='data-cancel'
+    if(!append)await account.allow(cmd==='save'?'library:write':'dataset:write')
     check(id && isAbsolute(id),'请指定已核对的私库草稿文件绝对路径')
     const file=await lstat(id)
-    check(file.isFile() && file.size<=(cmd==='data-save'?2*1024*1024:256*1024),
+    check(file.isFile() && file.size<=(append?32*1024*1024:cmd==='data-save'?2*1024*1024:256*1024),
+      append?'增量文件上限为 32 MiB，请核对完整题目':
       cmd==='data-save'?'请使用不超过 2 MiB 的数据文件':'请使用不超过 256 KiB 的技能草稿文件')
     const bytes=await readFile(id)
     check(hash(v.reviewed) && v.reviewed===sha(bytes),'请核对拟上传草稿，并指定该文件的 SHA-256 摘要')
     const draft=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))
+    if(append){
+      const {append_to,...delta}=draft
+      if(append_to)check((!v.base || v.base===append_to.id) && (!v['base-digest'] || v['base-digest']===append_to.source_digest),
+        '原库回执与参数不一致，请重新核对')
+      return account.appendData(v.base??append_to?.id??'',v['base-digest']??append_to?.source_digest??'',delta,cmd==='data-cancel')
+    }
+    check(!draft?.append_to,'增量只能使用 data-append 追加到原库')
     return cmd==='save'?account.save(draft):account.saveData(draft)
   }
   check(positionals.length<=2 && ['search','show','download','check','install','update','remove','list'].includes(cmd),

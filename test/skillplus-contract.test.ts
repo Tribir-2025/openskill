@@ -8,6 +8,44 @@ import {database} from './database.ts'
 import {service} from './approved.ts'
 import {sample} from './standalone.ts'
 import {digest} from '../src/db.ts'
+import {session} from '../.agents/skills/skillplus/scripts/account.ts'
+import {dataLibraryRoutes} from '../src/accounts/data-library.ts'
+import {authorRoutes} from '../src/accounts/authoring.ts'
+import {identity} from '../src/accounts/authorization.ts'
+
+test('作者分片追加与服务注册的接口一致，原库、增量与完整回执分离',async t=>{
+  const {pool,sqlite}=database()
+  t.after(()=>sqlite.close())
+  const origin='https://store.example',issuer='https://id.example/realm',now=1800000000
+  const owner=identity(issuer,'author')
+  const config={issuer,audience:origin,agentClients:['agent'],reviewClient:'reviewer',clientId:'api',mfa:'2'}
+  const resolve=async()=>({active:true,token_type:'Bearer',iss:issuer,aud:origin,sub:'author',
+    iat:now,exp:now+30,client_id:'agent',scope:'dataset:read dataset:write'})
+  const handlers=new Map<string,Handler>()
+  const router={get:(p:string,h:Handler)=>handlers.set('GET '+p,h),post:(p:string,h:Handler)=>handlers.set('POST '+p,h)}
+  authorRoutes(router,pool,{config,resolve},()=>now*1000)
+  dataLibraryRoutes(router,pool,{config,resolve},()=>now*1000)
+  const send:typeof fetch=async(url,init)=>{
+    const {pathname}=new URL(String(url))
+    const key=pathname.split('/')[4]
+    const route=init!.method+' '+(key?pathname.replace('/'+key,'/:id'):pathname)
+    const handle=handlers.get(route)
+    assert.ok(handle,route)
+    const value=await handle({params:{id:key},headers:init?.headers as Record<string,string>,
+      query:{},body:init?.body?JSON.parse(String(init.body)):undefined})
+    return Response.json(value)
+  }
+  const api=session(origin,send,{origin,access_token:'author'})
+  const data={author:owner,database_id:'chapter',data_version:'1',records:[{uid:'one',content:'第一段',scope:'第一章'}]}
+  const base=await api.saveData(data)
+  const delta={...data,data_version:'2',records:[{uid:'two',content:'第二段',scope:'第二章'}]}
+  const next=await api.appendData(base.id,base.source_digest,delta)
+  const full={...delta,records:[...data.records,...delta.records]}
+  assert.equal(next.source_digest,digest(full))
+  assert.deepEqual((await api.data(next.id)).dataset,full)
+  assert.equal((await api.data(base.id)).head_id,next.id)
+  assert.deepEqual((await api.data(base.id)).dataset,data)
+})
 
 // 使用服务实际注册的处理器，避免客户端和手写响应同时过期。
 function setup(t:import('node:test').TestContext){

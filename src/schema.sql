@@ -208,6 +208,18 @@ CREATE TABLE IF NOT EXISTS private_dataset (
 CREATE INDEX IF NOT EXISTS private_dataset_scan ON private_dataset(next_scan,id)
   WHERE scan IN ('pending','checking','error');
 CREATE INDEX IF NOT EXISTS private_dataset_owner ON private_dataset(owner_id,id);
+-- 最新私有版本与公开授权分开。暂存片不进入扫描、审核或供题目录。
+CREATE TABLE IF NOT EXISTS dataset_head (
+  owner_id TEXT NOT NULL, database_id TEXT NOT NULL, private_id TEXT NOT NULL REFERENCES private_dataset(id),
+  PRIMARY KEY(owner_id,database_id)
+);
+CREATE TABLE IF NOT EXISTS dataset_append_part (
+  base_id TEXT NOT NULL REFERENCES private_dataset(id), part_no INTEGER NOT NULL CHECK(part_no BETWEEN 0 AND 191),
+  operation TEXT NOT NULL, archive TEXT NOT NULL, PRIMARY KEY(base_id,part_no)
+);
+CREATE TABLE IF NOT EXISTS dataset_append_receipt (
+  operation TEXT PRIMARY KEY, result_id TEXT NOT NULL REFERENCES private_dataset(id)
+);
 CREATE TABLE IF NOT EXISTS dataset_review (
   id TEXT PRIMARY KEY, private_id TEXT NOT NULL REFERENCES private_dataset(id),
   review_digest TEXT NOT NULL, submitted_by TEXT NOT NULL, submitted_at BIGINT NOT NULL,

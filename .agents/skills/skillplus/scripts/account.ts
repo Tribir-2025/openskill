@@ -1,5 +1,6 @@
 import {createHash,randomBytes} from 'node:crypto'
 import {containsSecret} from './privacy.ts'
+import {digest} from './share.ts'
 import {homedir} from 'node:os'
 import {lstat,mkdir,mkdtemp,readFile,realpath,rename,rmdir,unlink,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
@@ -69,7 +70,14 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     // 整卷读回另含审核历史。其他接口保持原响应上限。
     const fullDataset=!body && path.startsWith('/me/datasets/') && id(path.slice('/me/datasets/'.length))
     const {data,status}=await json(send,origin+'/v1'+path,{method:body?'POST':'GET',headers:{authorization,
-      ...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})},fullDataset?2304*1024:undefined)
+      ...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})},fullDataset?33*1024*1024:undefined)
+    if(fullDataset && status===200){
+      const {dataset,...metadata}=data
+      check(Buffer.byteLength(JSON.stringify(metadata))<=256*1024 &&
+        Buffer.byteLength(JSON.stringify(dataset??null))<=32*1024*1024,'数据集或审核信息超出限制')
+    }
+    if(path.endsWith('/append') && status===409)throw new AccountError('基线版本、分片或题号冲突。请核对当前版本与原增量，必要时取消原操作。')
+    if(path.endsWith('/append') && status===413)throw new AccountError('合并后最多 65536 条，结构化题库上限 32 MiB，普通数据上限 256 KiB。')
     if(trial && status===403){
       if(data.code!=='guest_trial_expired')throw new AccountError('请核对当前公开技能、数据库及试读范围。')
       const reason='本库的 7 天游客试用已到期，游客不能继续读取或付款。'
@@ -121,6 +129,54 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
           !/[\x00-\x1f\x7f]/.test(v) && !path.test(v))) && !containsSecret(query),
         '仅可发送试读标识和分页参数，请移除正文、凭据和个人路径。')
       return request(read?'/trials/read':'/trials/inspect',query)
+    },
+    async manageAppend(key:string,reviewed:string,action:'select'|'discard'){
+      const user=await allow('dataset:write')
+      check(user.permissions.includes('dataset:read') && id(key) && /^[a-f0-9]{64}$/.test(reviewed),
+        '请核对原私有版本编号和本次操作摘要')
+      return request('/me/datasets/'+key+'/append',action==='select'?{action,base_digest:reviewed}:{action,operation:reviewed})
+    },
+    async appendData(base:string,base_digest:string,delta:unknown,cancel=false){
+      const user=await allow('dataset:write')
+      check(user.permissions.includes('dataset:read') && id(base) && /^[a-f0-9]{64}$/.test(base_digest),
+        '请核对数据库读写权限、原私有版本编号和来源摘要')
+      const input=delta as Record<string,unknown>
+      check(input && Object.keys(input).length===4 && input.author===user.id &&
+        typeof input.database_id==='string' && typeof input.data_version==='string' &&
+        Array.isArray(input.records) && input.records.length>0 && !containsSecret(input),
+        '请核对增量文件的作者、库名、版本和内容')
+      const chunks:unknown[][]=[]
+      let bytes=0
+      for(const record of input.records){
+        const size=Buffer.byteLength(JSON.stringify(record))+1
+        check(size<=192*1024,'单条记录超过 192 KiB，请核对内容，不要拆开完整题目')
+        if(!chunks.length || bytes+size>192*1024){chunks.push([]);bytes=0}
+        chunks.at(-1)!.push(record)
+        bytes+=size
+      }
+      check(chunks.length<=192 && Buffer.byteLength(JSON.stringify(input))<=32*1024*1024,
+        '增量过大，请分次追加到同一数据库')
+      const path='/me/datasets/'+base+'/append'
+      const meta={database_id:input.database_id,data_version:input.data_version,base_digest,
+        delta_digest:digest(input.records),parts:chunks.length}
+      if(cancel)return request(path,{...meta,action:'cancel'})
+      const status=await request(path,{...meta,action:'status'})
+      const result=(saved:Record<string,unknown>)=>{
+        check(saved && saved.database_id===input.database_id &&
+          (saved.data_version===input.data_version || saved.id===base && saved.source_digest===base_digest) &&
+          typeof saved.id==='string' && id(saved.id) && typeof saved.source_digest==='string' &&
+          /^[0-9a-f]{64}$/.test(saved.source_digest),'请核对返回的数据库、版本及摘要')
+        return saved
+      }
+      if(status.saved)return result(status.saved)
+      check(Array.isArray(status.received) && status.received.every((n:number)=>Number.isInteger(n)&&n>=0&&n<chunks.length))
+      for(const [index,records] of chunks.entries()){
+        if(status.received.includes(index))continue
+        const ack=await request(path,{...meta,action:'part',index,records})
+        if(ack.saved)return result(ack.saved)
+        check(ack.received===index,'分片回执不匹配，请使用原参数重试')
+      }
+      return result((await request(path,{...meta,action:'commit'})).saved)
     },
     async saveData(data:unknown){
       const user=await allow('dataset:write')

@@ -43,6 +43,9 @@ INSERT INTO pg_temp.os_write_access VALUES
     'scan,lease,next_scan,engine,scanned_at,scan_digest'),
   ('private_dataset','id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan',
     'scan,lease,next_scan,engine,scanned_at,scan_digest'),
+  ('dataset_head','*','private_id'),
+  ('dataset_append_part','*',NULL),
+  ('dataset_append_receipt','*',NULL),
   ('publication_review','id,private_id,channel,app,purpose,review_digest,submitted_by,submitted_at,state',
     'state,reviewer,reason,decided_at'),
   ('dataset_review','id,private_id,review_digest,submitted_by,submitted_at,state',
@@ -69,7 +72,7 @@ SELECT NOT EXISTS (
   LEFT JOIN pg_temp.os_write_access w ON w.relation=c.relname
   WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r'
     AND (has_table_privilege(:'os_runtime',c.oid,'TRUNCATE,TRIGGER')
-      OR (c.relname <> 'guest_credential' AND has_table_privilege(:'os_runtime',c.oid,'DELETE'))
+      OR (c.relname NOT IN ('guest_credential','dataset_append_part') AND has_table_privilege(:'os_runtime',c.oid,'DELETE'))
       OR (has_column_privilege(:'os_runtime',c.oid,a.attnum,'INSERT')
           AND w.ins IS DISTINCT FROM '*' AND a.attname::text <> ALL(string_to_array(coalesce(w.ins,''),',')))
       OR (has_column_privilege(:'os_runtime',c.oid,a.attnum,'UPDATE')
@@ -98,11 +101,12 @@ GRANT USAGE ON SCHEMA :"os_schema" TO :"os_runtime";
 GRANT SELECT ON principal_link,dataset_grant,dataset_scope,frozen_grant,binding,operation_receipt,
   skill_publisher,skill_version,publication,verified_publisher,review_admin,private_skill,publication_review,
   dataset_publisher,hosted_dataset,dataset_record,private_dataset,dataset_review,
+  dataset_head,dataset_append_part,dataset_append_receipt,
   database_trial,database_query,pricing,database_entitlement,delivery,resource_cursor,offer,database_order,
   guest_task,guest_execution,guest_credential TO :"os_runtime";
 GRANT SELECT(order_id,merchant_id,app_id,expires_at,state,code_url) ON native_charge TO :"os_runtime";
 GRANT SELECT(skill_id) ON first_publication TO :"os_runtime";
-GRANT DELETE ON guest_credential TO :"os_runtime";
+GRANT DELETE ON guest_credential,dataset_append_part TO :"os_runtime";
 SELECT format('GRANT %s%s ON %I.%I TO %I', verb,
   CASE WHEN cols='*' THEN '' ELSE '('||cols||')' END, current_schema(),relation,:'os_runtime')
 FROM pg_temp.os_write_access

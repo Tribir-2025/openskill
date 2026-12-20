@@ -116,6 +116,12 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
       FROM private_skill,publication_review,review_admin,verified_publisher WHERE FALSE
       UNION ALL SELECT scan_digest,review_digest,NULL,NULL,dataset_publisher.author,NULL
       FROM private_dataset,dataset_review,dataset_publisher WHERE FALSE`)
+      await db.query(`EXPLAIN INSERT INTO dataset_head(owner_id,database_id,private_id)
+        SELECT owner_id,database_id,private_id FROM dataset_head WHERE FALSE
+        ON CONFLICT(owner_id,database_id) DO UPDATE SET private_id=excluded.private_id`)
+      await db.query('EXPLAIN INSERT INTO dataset_append_part SELECT * FROM dataset_append_part WHERE FALSE')
+      await db.query('EXPLAIN DELETE FROM dataset_append_part WHERE FALSE')
+      await db.query('EXPLAIN INSERT INTO dataset_append_receipt SELECT * FROM dataset_append_receipt WHERE FALSE')
       // 核对上传、领取和结果回写。扫描领取返回整行，因此也要检查所有列的读权。
       for(const [table,columns] of [
         ['private_skill','id,owner_id,skill_id,version,manifest,manifest_digest,archive,client,scan,next_scan'],
@@ -191,8 +197,8 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
   authorRoutes(app as unknown as Router,pool,accounts,clock)
   // 保留整卷题号、材料和独立详解。大请求只允许题库保存和逐条审核决定。
   app.addHook('onRoute',route=>{
-    if(route.method==='POST' && ['/v1/me/datasets','/v1/admin/dataset-reviews/:id/decision'].includes(route.url))
-      route.bodyLimit=2*1024*1024
+    if(route.method==='POST' && route.url==='/v1/me/datasets')route.bodyLimit=2*1024*1024
+    if(route.method==='POST' && route.url==='/v1/admin/dataset-reviews/:id/decision')route.bodyLimit=32*1024*1024
   })
   dataLibraryRoutes(app as unknown as Router,pool,accounts,clock)
   return app

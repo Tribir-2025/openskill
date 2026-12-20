@@ -17,6 +17,35 @@ const brief={source:'session',skill_id:'fraction-tutor',version:'1.0.0',name:'�
   database_notes:'可从已授权同类例题中选择，缺少授权时直接比较用户给的分数。',output:'给出通分步骤和比较结果',
   example:'比较二分之一和三分之一，通分为六分之三和六分之二。',recovery:'请核对分母是否为零。',
   data:{database_id:'exercise',data_version:'1',records:[{scope:'分数',content:'比较二分之一和三分之一。'}]}}
+test('从已有库回执离线打包，草稿引用合并摘要，仅写增量文件，异库或篡改基线拒绝',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'dataset-append-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const dataset=withRows(single).dataset!
+  const base={id:'d185f6f5-d9e8-493d-943b-29de15aaec25',dataset,source_digest:digest(dataset)}
+  const rows=Array.from({length:150},(_,i)=>({...single,uid:'new-'+i,content:'比较分数'+i+'甲'.repeat(1400)}))
+  const source={...brief,data:{...brief.data,data_version:'2',records:rows}}
+  const input=join(dir,'source.json'),file=join(dir,'base.json')
+  await writeFile(input,JSON.stringify(source))
+  const execute=()=>run(['pack',input,'--base-file',file,'--root',dir])
+  for(const other of [{...dataset,database_id:'other'},{...dataset,author:'someone'},{...dataset,data_version:'2'}]){
+    await writeFile(file,JSON.stringify({...base,dataset:other,source_digest:digest(other)}))
+    await assert.rejects(execute())
+  }
+  await writeFile(file,JSON.stringify({...base,source_digest:digest('变更')}))
+  await assert.rejects(execute())
+  await writeFile(file,JSON.stringify(base))
+  const output=await execute() as any
+  assert.equal(output.base.id,base.id)
+  assert.equal(output.base.source_digest,base.source_digest)
+  const delta=JSON.parse(await readFile(output.dataset.path,'utf8'))
+  assert.deepEqual(delta.append_to,output.base)
+  const draft=JSON.parse(await readFile(output.draft.path,'utf8'))
+  assert.equal(delta.records.length,rows.length)
+  assert.equal(draft.manifest.datasets[0].source_digest,digest({...dataset,data_version:'2',records:[...dataset.records,...delta.records]}))
+  assert.equal(draft.manifest.datasets[0].database_id,dataset.database_id)
+  assert.equal(draft.manifest.datasets[0].data_version,'2')
+})
+
 test('整理稿含服务凭据时不生成任何文件',()=>{
   for(const entry of ['Bearer '+'a'.repeat(24),'Guest '+'b'.repeat(43),'{"password":"example"}']){
     assert.throws(()=>pack({...brief,steps:[entry]}))

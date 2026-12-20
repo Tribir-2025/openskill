@@ -6,6 +6,75 @@ import {type Dataset,projectRecord,type Review} from '../src/datasets/hosting.ts
 import {scanOne} from '../src/registry/scanner.ts'
 import {buildApp} from '../src/server.ts'
 import {database} from './database.ts'
+import {session} from '../.agents/skills/skillplus/scripts/account.ts'
+
+test('向已有库分批追加，丢失回执后断点续传，只创建一个完整待审版本',async t=>{
+  const {save,request,count,scan,submit}=setup(t)
+  const base=(await save(typed)).data
+  const records=Array.from({length:340},(_,i)=>({...typed.records[0],uid:'extra-'+i,
+    content:'请比较这两个数的大小。'+String(i)+'甲'.repeat(2140)}))
+  const delta={...typed,data_version:'2',records:[...typed.records,...records]}
+  const result={...delta,records:[...typed.records,...records]}
+  let fail=true,first=0
+  const origin='https://store.example'
+  const api=session(origin,async(url,options)=>{
+    const path=String(url).slice(origin.length+4)
+    const input=options?.body?JSON.parse(String(options.body)):undefined
+    const response=await request('author',path,input)
+    if(input?.action==='part' && input.index===0){
+      first++
+      if(fail){fail=false;throw Error('断开')}
+    }
+    return Response.json(response.data,{status:response.status})
+  },{origin,access_token:'author'})
+  assert.ok(Buffer.byteLength(JSON.stringify(delta))>2*1024*1024)
+  await assert.rejects(api.appendData(base.id,base.source_digest,delta),/断开/)
+  assert.equal(count('private_dataset'),1)
+  const done=await api.appendData(base.id,base.source_digest,delta)
+  assert.equal(first,1)
+  assert.equal(done.source_digest,digest(result))
+  assert.equal(done.scan,'pending')
+  assert.equal((await api.appendData(base.id,base.source_digest,delta)).id,done.id)
+  assert.equal(count('private_dataset'),2)
+  assert.equal(count('dataset_append_part'),0)
+  assert.deepEqual((await api.data(done.id)).dataset,result)
+  assert.deepEqual((await api.data(base.id)).dataset,typed)
+  assert.equal((await submit(done.id,result)).status,409)
+  await scan();await scan()
+  assert.equal((await submit(done.id,result)).status,200)
+})
+
+test('追加按作者、基线和内容隔离，拒绝丢片、冲突、串库和旧版本分叉',async t=>{
+  const {save,request,count}=setup(t)
+  const base=(await save()).data
+  const url=mine+'/'+base.id+'/append'
+  const next={...item,uid:'second'}
+  const meta={base_digest:base.source_digest,database_id:source.database_id,data_version:'2',
+    delta_digest:digest([next]),parts:1}
+  const chunk={...meta,action:'part',index:0,records:[next]}
+  const call=(payload:object)=>request('author',url,payload)
+  for(const u of ['reader','other','guest','skill'])assert.notEqual((await request(u,url,chunk)).status,200)
+  for(const change of [{database_id:'wrong'},{index:1},{base_digest:digest('other')},{parts:0},
+    {records:[{...next,content:'token=invalid'}]},{data_version:'1'}])
+    assert.notEqual((await call({...chunk,...change})).status,200)
+  assert.equal(count('dataset_append_part'),0)
+  assert.equal((await call({...meta,action:'commit'})).status,409)
+  assert.equal((await call(chunk)).status,200)
+  assert.equal((await call(chunk)).status,200)
+  assert.equal((await call({...chunk,records:[item]})).status,409)
+  assert.equal((await call({...meta,action:'cancel',data_version:'other'})).status,409)
+  assert.equal((await call({...meta,action:'cancel'})).status,200)
+  const conflict={...chunk,records:[{...item,content:'改动旧题'}]}
+  conflict.delta_digest=digest(conflict.records)
+  assert.equal((await call(conflict)).status,200)
+  assert.equal((await call({...meta,delta_digest:conflict.delta_digest,action:'commit'})).status,409)
+  await call({...meta,delta_digest:conflict.delta_digest,action:'cancel'})
+  assert.equal((await call(chunk)).status,200)
+  await save({...source,data_version:'3'})
+  await save(source)
+  assert.equal((await call({...meta,action:'commit'})).status,409)
+  assert.equal(count('private_dataset'),2)
+})
 
 const config={issuer:'https://id.example/realm',audience:'https://store.example',clientId:'api',
   agentClients:['agent'],reviewClient:'console',mfa:'2'}
@@ -57,6 +126,70 @@ function setup(t:import('node:test').TestContext) {
   const count=(table:string)=>sqlite.prepare('SELECT COUNT(*) n FROM '+table).get()!.n
   return {save,request,submit,scan,pool,sqlite,clock,tick:()=>now+=61000,pending,count}
 }
+
+test('多版本旧库由作者显式选定基线，不能改选、覆盖历史同内容版本或取消下一批',async t=>{
+  const {save,request,sqlite,count}=setup(t)
+  const extra={...item,uid:'new'}
+  const one=(await save({...source,records:[item,extra]})).data
+  const two=(await save({...source,data_version:'2'})).data
+  sqlite.exec('DELETE FROM dataset_head')
+  const path=mine+'/'+two.id
+  const call=(body:object)=>request('author',path+'/append',body)
+  const chunk={action:'part',base_digest:two.source_digest,database_id:two.database_id,data_version:'1',
+    delta_digest:digest([extra]),parts:1,index:0,records:[extra]}
+  assert.equal((await call(chunk)).status,409)
+  assert.equal((await call({action:'select',base_digest:two.source_digest})).status,200)
+  assert.equal((await request('author',mine+'/'+one.id+'/append',{action:'select',base_digest:one.source_digest})).status,409)
+  assert.equal((await call(chunk)).status,409)
+  assert.equal((await call({...chunk,data_version:'3'})).status,200)
+  const op=(await request('author',path)).data.pending_append
+  assert.match(op,/^[a-f0-9]{64}$/)
+  assert.equal((await call({action:'discard',operation:op})).status,200)
+  assert.equal((await call({...chunk,data_version:'4'})).status,200)
+  assert.equal((await call({action:'discard',operation:op})).status,409)
+  assert.equal(count('dataset_append_part'),1)
+  assert.equal(count('private_dataset'),2)
+})
+
+test('大库完整审核凭证允许超过 2 MiB，缺少一题凭证仍拒绝',async t=>{
+  const {save,request,scan,submit,count}=setup(t)
+  const base=(await save(typed)).data
+  const records=Array.from({length:6000},(_,i)=>({...typed.records[0],uid:'row-'+i}))
+  const source={...typed,data_version:'2',records:[...typed.records,...records]}
+  const parts=20
+  const meta={database_id:source.database_id,data_version:'2',base_digest:base.source_digest,parts,delta_digest:digest(records)}
+  const path=mine+'/'+base.id+'/append'
+  for(let index=0;index<parts;index++){
+    const chunk=records.slice(index*300,(index+1)*300)
+    assert.equal((await request('author',path,{...meta,action:'part',index,records:chunk})).status,200)
+  }
+  const done=await request('author',path,{...meta,action:'commit'})
+  assert.equal(done.status,200)
+  await scan();await scan()
+  const entry=await submit(done.data.saved.id,source)
+  const decision={decision:'approve',reason:'合成审核凭证',review_digest:entry.data.review_digest,review:evidence(source)}
+  assert.ok(Buffer.byteLength(JSON.stringify(decision))>2*1024*1024)
+  const url=queue+'/'+entry.data.id+'/decision'
+  const missing={...decision,review:{...decision.review,quality:decision.review.quality.slice(1)}}
+  assert.notEqual((await request('reviewer',url,missing)).status,200)
+  assert.equal(count('dataset_record'),0)
+  assert.equal((await request('reviewer',url,decision)).status,200)
+  assert.equal(count('dataset_record'),6001)
+})
+
+test('完整重放相同记录不生成空版本，错误摘要不发布，取消可恢复',async t=>{
+  const {save,request,count}=setup(t)
+  const base=(await save()).data
+  const call=(input:object)=>request('author',mine+'/'+base.id+'/append',input)
+  const meta={base_digest:base.source_digest,database_id:source.database_id,data_version:'2',parts:1,
+    delta_digest:digest([item])}
+  await call({...meta,action:'part',index:0,records:[{...item,uid:'wrong'}]})
+  assert.equal((await call({...meta,action:'commit'})).status,409)
+  await call({...meta,action:'cancel'})
+  await call({...meta,action:'part',index:0,records:[item]})
+  assert.deepEqual((await call({...meta,action:'commit'})).data.saved,base)
+  assert.equal(count('private_dataset'),1)
+})
 
 test('数据集只接收本人原文，不接受游客、技能授权、额外凭据或自报审核结果',async t=>{
   const {request,save,count}=setup(t)

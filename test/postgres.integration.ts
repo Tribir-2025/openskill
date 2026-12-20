@@ -703,7 +703,9 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
       'UPDATE(position) ON resource_cursor','UPDATE(lock_hint) ON pricing','INSERT ON offer',
       'UPDATE(state) ON database_order',
       'UPDATE(lease) ON private_skill','UPDATE(scan_digest) ON private_dataset',
-      'INSERT(archive) ON private_skill','INSERT(source_digest) ON private_dataset']) {
+      'INSERT(archive) ON private_skill','INSERT(source_digest) ON private_dataset',
+      'UPDATE(private_id) ON dataset_head','INSERT ON dataset_append_part','DELETE ON dataset_append_part',
+      'INSERT ON dataset_append_receipt']) {
       admin(`REVOKE ${permission} FROM ${role};`)
       assert.equal((await app.inject('/ready')).statusCode,503,permission)
       admin(`GRANT ${permission} TO ${role};`)
@@ -766,6 +768,19 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
     assert.deepEqual(await actual.replay(frozen),{replay:true})
     await assert.rejects(actual.isolateSkill(action))
     assert.equal((await actual.search(scope,'fractions')).length,1)
+    const appendPath='me/datasets/'+saved.json().id+'/append'
+    const records=[{...data.records[0],uid:'q2',content:'请比较分子相同的两个分数。'}]
+    const add={base_digest:digest(data),database_id:data.database_id,delta_digest:digest(records),parts:1}
+    for(const data_version of ['2','3']){
+      const response=await request('author',appendPath,{...add,data_version,action:'part',index:0,records})
+      assert.equal(response.statusCode,data_version==='2'?200:409)
+    }
+    const commit=()=>request('author',appendPath,{...add,data_version:'2',action:'commit'})
+    const committed=await repeat(commit)
+    assert.deepEqual(committed.map(r=>r.statusCode),[200,200])
+    assert.deepEqual(committed[0].json(),committed[1].json())
+    const merged=committed[0].json().saved
+    assert.equal(merged.source_digest,digest({...data,data_version:'2',records:[...data.records,...records]}))
     const operator=schema+'_isolate'
     admin(`CREATE ROLE ${operator} NOLOGIN;
       GRANT USAGE ON SCHEMA ${schema} TO ${operator};

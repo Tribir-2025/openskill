@@ -4,7 +4,7 @@ import {hostDataset,label,questionShape,type Dataset,type Review} from '../datas
 import {containsSecret,secretPatterns} from '../registry/checks.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router} from '../routes.ts'
-import type {Accounts} from './authorization.ts'
+import {permit,type Accounts} from './authorization.ts'
 import {after,createAccess,fields,page} from './authoring.ts'
 
 type Row=Record<string,unknown>
@@ -39,7 +39,7 @@ export function datasetContainsSecret(input:unknown):boolean {
 }
 
 // 私库可保存待补原文。只核对归属、字段及文本类型，正式供题仍由 hostDataset 逐条验收。
-export async function savePrivateDataset(db:Connection,owner:string,input:unknown,at:number) {
+async function validateDataset(owner:string,input:unknown) {
   fields(input,['database_id','data_version','author','records'])
   requireThat(!datasetContainsSecret(input),'请移除凭据后再保存',400)
   const {database_id,data_version,author,records}=input
@@ -112,6 +112,7 @@ export async function savePrivateDataset(db:Connection,owner:string,input:unknow
     }
   }
   const archive=JSON.stringify(input)
+  requireThat(Buffer.byteLength(archive)<=32*1024*1024,'合并后的数据集超过 32 MiB，请核对原库与增量',413)
   if(Buffer.byteLength(archive)>256*1024)
     requireThat(records.length && records.every(r=>['choice-v1','short-answer-v1','written-v1','multi-blank-v1'].includes(r.question?.format)),
       '超过 256 KiB 的数据集须整卷使用结构化题目',413)
@@ -120,9 +121,19 @@ export async function savePrivateDataset(db:Connection,owner:string,input:unknow
     AbortSignal.timeout(1000))
   requireThat(check.status==='pass' && !/(?:password|api[_-]?key|token|secret|密码)\s*[:=]|\b(?:Bearer|Guest)\s+[a-z0-9._~-]{12,}/i.test(archive),
     '请移除凭据后再保存',400)
-  await db.query(`INSERT INTO private_dataset(id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan)
-    VALUES($1,$2,$3,$4,$5,$6,'pending',$7) ON CONFLICT DO NOTHING`,
+  return {database_id,data_version,source,archive}
+}
+export async function savePrivateDataset(db:Connection,owner:string,input:unknown,at:number) {
+  const {database_id,data_version,source,archive}=await validateDataset(owner,input)
+  const {rows:[previous]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2 FOR UPDATE',[owner,database_id])
+  const {rows:[added]}=await db.query(`INSERT INTO private_dataset(id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan)
+    VALUES($1,$2,$3,$4,$5,$6,'pending',$7) ON CONFLICT DO NOTHING RETURNING id`,
     [randomUUID(),owner,database_id,data_version,source,archive,at])
+  if(added){
+    await db.query(`INSERT INTO dataset_head(owner_id,database_id,private_id) VALUES($1,$2,$3)
+      ON CONFLICT(owner_id,database_id) DO UPDATE SET private_id=excluded.private_id`,[owner,database_id,String(added.id)])
+    if(previous)await db.query('DELETE FROM dataset_append_part WHERE base_id=$1',[String(previous.private_id)])
+  }
   const {rows:[row]}=await db.query('SELECT * FROM private_dataset WHERE owner_id=$1 AND database_id=$2 AND data_version=$3',
     [owner,database_id,data_version])
   requireThat(row?.source_digest===source,'此数据版本已保存，修改内容请另存新版本',409)
@@ -172,8 +183,108 @@ async function approve(db:Connection,data:Dataset,reviewer:string,input:unknown)
   await hostDataset(db,input as Review,data)
 }
 
+// 分片属于指定作者的某一份基线。只在完整合并通过后生成一份新的待扫描原件。
+async function append(db:Connection,owner:string,id:string,input:unknown,at:number) {
+  const bad='请核对追加操作、基线与分片信息'
+  const stale='当前版本已变化，请重新读取原库，核对后再追加'
+  const busy='此版本已有不同的补充内容，请先恢复或取消原操作'
+  const {rows:[base]}=await db.query(`SELECT id,owner_id,database_id,data_version,source_digest,scan FROM private_dataset
+    WHERE id=$1 AND owner_id=$2`,[id,owner])
+  requireThat(base,missing,404)
+  const target=[owner,String(base.database_id)]
+  const lock=async()=> (await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2 FOR UPDATE',target)).rows[0]
+  const special=(input as Row)?.action
+  if(special==='select'){
+    fields(input,['action','base_digest'])
+    requireThat(input.base_digest===base.source_digest,stale,409)
+    await db.query('INSERT INTO dataset_head(owner_id,database_id,private_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[...target,id])
+    requireThat((await lock())?.private_id===id,stale,409)
+    return {head_id:id}
+  }
+  if(special==='discard'){
+    fields(input,['action','operation'])
+    requireThat(typeof input.operation==='string' && /^[a-f0-9]{64}$/.test(input.operation),bad,400)
+    requireThat((await lock())?.private_id===id,stale,409)
+    const removed=await db.query('DELETE FROM dataset_append_part WHERE base_id=$1 AND operation=$2 RETURNING part_no',[id,input.operation])
+    requireThat(removed.rows.length,busy,409)
+    return {cancelled:true}
+  }
+  fields(input,['action','database_id','base_digest','data_version','delta_digest','parts'],['index','records'])
+  const {action,database_id,base_digest,data_version,delta_digest,parts}=input
+  requireThat(['status','part','commit','cancel'].includes(String(action)) && typeof action==='string' &&
+    label(database_id) && label(data_version) && typeof parts==='number' && Number.isInteger(parts) &&
+    parts>0 && parts<=192 && typeof delta_digest==='string' && /^[a-f0-9]{64}$/.test(delta_digest) &&
+    !containsSecret(data_version),bad,400)
+  requireThat(base.database_id===database_id && base.source_digest===base_digest && base.data_version!==data_version,stale,409)
+  const key=digest(['append-v1',owner,id,base_digest,database_id,data_version,delta_digest,parts])
+  if(action!=='part')requireThat(!Object.hasOwn(input,'records') && !Object.hasOwn(input,'index'),bad,400)
+  // 老库只有一个版本时可直接承接。多个历史版本的先后关系不能从 UUID 推断。
+  await db.query(`INSERT INTO dataset_head(owner_id,database_id,private_id)
+    SELECT owner_id,database_id,MIN(id) FROM private_dataset WHERE owner_id=$1 AND database_id=$2
+    GROUP BY owner_id,database_id HAVING COUNT(*)=1 ON CONFLICT DO NOTHING`,[owner,database_id])
+  const head=await lock()
+  const {rows:[prior]}=await db.query('SELECT result_id FROM dataset_append_receipt WHERE operation=$1',[key])
+  if(prior){
+    requireThat(action!=='cancel','此操作已保存，不能取消',409)
+    return {saved:summary(await mine(db,owner,String(prior.result_id)))}
+  }
+  requireThat(head?.private_id===id,stale,409)
+  const occupied=await db.query('SELECT id FROM private_dataset WHERE owner_id=$1 AND database_id=$2 AND data_version=$3',
+    [...target,data_version])
+  requireThat(!occupied.rows.length,'此版本号已经使用，请选择新版本',409)
+  const {rows}=await db.query('SELECT part_no,operation FROM dataset_append_part WHERE base_id=$1 ORDER BY part_no',[id])
+  requireThat(rows.every(row=>row.operation===key),busy,409)
+  const clear=()=>db.query('DELETE FROM dataset_append_part WHERE base_id=$1',[id])
+  if(action==='cancel'){await clear();return {cancelled:true}}
+  if(action==='status')return {received:rows.map(r=>r.part_no)}
+  if(action==='part'){
+    const {index,records}=input
+    requireThat(typeof index==='number' && Number.isInteger(index) && index>=0 && index<parts &&
+      Array.isArray(records) && records.length>0 && records.every(r=>label(r?.uid)),bad,400)
+    const {archive}=await validateDataset(owner,{database_id,data_version,author:owner,records})
+    requireThat(Buffer.byteLength(archive)<=256*1024,'每片不能超过 256 KiB',413)
+    const {rows:[chunk]}=await db.query(`INSERT INTO dataset_append_part(base_id,part_no,operation,archive)
+      VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING part_no`,[id,index,key,archive])
+    if(!chunk){
+      const {rows:[old]}=await db.query('SELECT archive FROM dataset_append_part WHERE base_id=$1 AND part_no=$2',[id,index])
+      requireThat(old && digest(JSON.parse(String(old.archive)).records)===digest(records),busy,409)
+    }
+    return {received:index}
+  }
+  requireThat(rows.length===parts && rows.every((r,i)=>r.part_no===i),'请先传完全部分片',409)
+  const chunks=await db.query('SELECT archive FROM dataset_append_part WHERE base_id=$1 ORDER BY part_no',[id])
+  const delta:Dataset['records']=chunks.rows.flatMap(r=>JSON.parse(String(r.archive)).records)
+  requireThat(digest(delta)===delta_digest,'补充内容摘要不一致，请取消后重新核对',409)
+  const data=original(await mine(db,owner,id))
+  const seen=new Map<string,string>()
+  const total=data.records.length
+  for(const record of data.records){
+    requireThat(label(record.uid) && !seen.has(record.uid),'原库存在空题号或重号，请先核对',409)
+    seen.set(record.uid,digest(record))
+  }
+  for(const record of delta){
+    const hash=digest(record)
+    if(seen.has(record.uid)){
+      requireThat(seen.get(record.uid)===hash,'同一题号的内容不同，请单独提交修订审核',409)
+      continue
+    }
+    seen.set(record.uid,hash)
+    data.records.push(record)
+  }
+  requireThat(data.records.length<=65536,'单库超过 65536 条审核容量，请核对内容',413)
+  const saved=data.records.length===total?summary(base):
+    await savePrivateDataset(db,owner,{...data,data_version},at)
+  await db.query('INSERT INTO dataset_append_receipt(operation,result_id) VALUES($1,$2)',[key,String(saved.id)])
+  await clear()
+  return {saved}
+}
+
 export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
   const access=createAccess(pool,accounts,clock)
+  app.post('/v1/me/datasets/:id/append',access('dataset:write',async(db,u,r)=>{
+    permit(u,'dataset:read',clock)
+    return append(db,u.id,r.params.id,r.body,clock())
+  }))
   app.post('/v1/me/datasets',access('dataset:write',(db,u,r)=>savePrivateDataset(db,u.id,r.body,clock())))
   app.get('/v1/me/datasets',access('dataset:read',async(db,u,r)=>{
     const {rows}=await db.query(`SELECT id,database_id,data_version,source_digest,scan FROM private_dataset
@@ -184,7 +295,9 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
     const row=await mine(db,u.id,r.params.id)
     const {rows}=await db.query(`SELECT id,state,reason,decided_at FROM dataset_review
       WHERE private_id=$1 ORDER BY submitted_at DESC,id LIMIT 25`,[r.params.id])
-    return {...summary(row),dataset:original(row),reviews:rows}
+    const {rows:[head]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2',[u.id,String(row.database_id)])
+    const {rows:[batch]}=await db.query('SELECT operation FROM dataset_append_part WHERE base_id=$1 LIMIT 1',[r.params.id])
+    return {...summary(row),dataset:original(row),reviews:rows,head_id:head?.private_id??null,pending_append:batch?.operation??null}
   }))
   app.post('/v1/me/datasets/:id/submit',access('dataset:submit',async(db,u,r)=>{
     fields(r.body,['source_digest'])
@@ -218,6 +331,11 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
   app.post('/v1/admin/dataset-reviews/:id/decision',access('review:decide',async(db,u,r)=>{
     fields(r.body,['decision','reason','review_digest'],['review'])
     const {decision,reason,review_digest,review}=r.body
+    if(Buffer.byteLength(JSON.stringify(r.body))>2*1024*1024){
+      const quality=(review as Row)?.quality
+      requireThat(label(reason) && decision==='approve' && Array.isArray(quality) && quality.length<=65536,
+        '请仅上传整库审核凭证，缩短审核说明',413)
+    }
     requireThat(!containsSecret(reason),'请移除审核说明中的凭据',400)
     requireThat((decision==='approve'||decision==='reject') && label(reason) &&
       (decision==='approve')===Object.hasOwn(r.body,'review'),'请核对决定、理由及审核凭证',400)

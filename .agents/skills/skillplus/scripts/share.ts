@@ -19,7 +19,7 @@ function check(ok:unknown,message='请核对会话提炼结果和数据库字段
 function sha(value:string|Buffer){
   return createHash('sha256').update(value).digest('hex')
 }
-function digest(value:unknown) {
+export function digest(value:unknown) {
   return sha(JSON.stringify(value,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?
     Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v))
 }
@@ -101,12 +101,32 @@ function database(raw:unknown,author:string):Data {
     return question?{uid,scope,content,question}:{uid,scope,content}
   })
   const data={database_id,data_version,author,records}
-  check(Buffer.byteLength(JSON.stringify(data))<=262144,'数据超过单批上限，请按独立数据集拆分')
   return data
 }
 
+function combined(base:unknown,delta:Data) {
+  const prior=base as {id:string,source_digest:string,dataset:Data}
+  const data=prior?.dataset
+  check(typeof prior?.id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(prior.id) &&
+    data && Array.isArray(data.records) && data.author===delta.author && data.database_id===delta.database_id &&
+    data.data_version!==delta.data_version && digest(data)===prior.source_digest,
+    '请核对原库回执、作者和来源摘要，并指定尚未使用的新版本')
+  const records=data.records.slice()
+  const head=(base as Row).head_id
+  check(!head || head===prior.id,'当前基线已变化，请取回最新版本')
+  const seen=new Map(records.map(r=>[r.uid,digest(r)]))
+  check(seen.size===records.length,'原库题号重复，请先核对')
+  for(const row of delta.records){
+    const old=seen.get(row.uid)
+    if(old)check(old===digest(row),'同题号内容不同，请单独修订')
+    else records.push(row)
+  }
+  check(records.length>data.records.length,'没有新增记录，请继续使用原版本')
+  return {...data,data_version:delta.data_version,records}
+}
+
 // 输入仅含本机挑选、改写、脱敏后的方法与可选记录，不遍历会话历史或宿主工作目录。
-export function pack(raw:unknown) {
+export function pack(raw:unknown,base?:unknown) {
   check(!containsSecret(raw),'请先移除会话中的凭据')
   record(raw,['source','skill_id','version','name','description','publisher','materials','steps','database_notes',
     'output','example','recovery','data','author','sources','category'])
@@ -132,19 +152,36 @@ export function pack(raw:unknown) {
   check(Buffer.byteLength(archive)<=8192 && !/<\s*\/?\w+|~~~|SkillBridge|skill\.json|购买技能|付费激活|补差价/i.test(archive),
     '请保持单文件正文不超过 8 KB，移除内部引用和技能付费条件')
   const dataset=raw.data===undefined?null:database(raw.data,raw.author===undefined?publisher:clean(raw.author))
-  const datasets=dataset?[{database_id:dataset.database_id,data_version:dataset.data_version,author:dataset.author,
-    source_digest:digest(dataset),actions:['read']}]:[]
+  check(base===undefined || dataset,'追加时请提供增量数据')
+  const full=base===undefined?dataset:combined(base,dataset!)
+  if(full){
+    if(base)check(full.records.length<=65536,'合并后的记录数量超过 65536 条，请核对内容')
+    const bytes=Buffer.byteLength(JSON.stringify(full))
+    check(bytes<=256*1024 || full.records.every(r=>r.question),'超过 256 KiB 的数据库须全部为结构化题目')
+    check(bytes<=(base===undefined?2:32)*1024*1024,base===undefined?
+      '请先保存首批完整题目，再用 --base-file 向同一库追加':'合并后的完整库超过 32 MiB，请核对基线和增量')
+  }
+  const datasets=full?[{database_id:full.database_id,data_version:full.data_version,author:full.author,
+    source_digest:digest(full),actions:['read']}]:[]
   const manifest={skill_id,version,name,publisher,category,material_requirement,sources:sources.map(s=>clean(s)),
     package_digest:sha(archive),dependencies:[] as string[],capabilities:[] as string[],datasets}
   check(Buffer.byteLength(JSON.stringify(manifest))<=60*1024)
   return {draft:{archive,manifest},dataset}
 }
 
-export async function exportDraft(input:string,root?:string) {
+export async function exportDraft(input:string,root?:string,baseFile?:string) {
   check(input && isAbsolute(input) && root && isAbsolute(root),'请指定整理稿和输出目录的绝对路径')
   const info=await lstat(input)
-  check(info.isFile() && info.size<=512*1024 && (await lstat(root)).isDirectory())
-  const result=pack(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await readFile(input))))
+  check(info.isFile() && info.size<=33*1024*1024 && (await lstat(root)).isDirectory())
+  const read=async(path:string)=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await readFile(path)))
+  let base
+  if(baseFile!==undefined){
+    check(isAbsolute(baseFile),'请指定原库回执的绝对路径')
+    const stat=await lstat(baseFile)
+    check(stat.isFile() && stat.size<=33*1024*1024)
+    base=await read(baseFile)
+  }
+  const result=pack(await read(input),base)
   const {draft,dataset}=result
   const directory=join(await realpath(root),draft.manifest.skill_id.split('.').at(-1)!+'-'+draft.manifest.version)
   await mkdir(directory,{mode:0o700})
@@ -155,7 +192,10 @@ export async function exportDraft(input:string,root?:string) {
   }
   const skill=await output('SKILL.md',draft.archive)
   const content=await output('draft.json',JSON.stringify(draft))
-  const data=dataset?await output('dataset.json',JSON.stringify(dataset)):null
+  const append_to=base?{id:base.id,source_digest:base.source_digest}:undefined
+  const data=dataset?await output(base?'delta.json':'dataset.json',JSON.stringify({...dataset,append_to})):null
   return {skill,draft:content,dataset:data,records:dataset?.records.length??0,
-    message:'仅保存到本机。请分别核对拟公开正文和私有数据，再决定是否上传。'}
+    ...(base?{base:{id:base.id,source_digest:base.source_digest}}:{}),
+    message:base?'仅写入本机。使用 data-append 追加增量，回读整库摘要与草稿一致后再提审。':
+      '仅保存到本机。请分别核对拟公开正文和私有数据，再决定是否上传。'}
 }
