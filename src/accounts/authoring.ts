@@ -4,7 +4,7 @@ import {authenticate,permit,type Accounts,type Actor} from './authorization.ts'
 import type {Router,Request} from '../routes.ts'
 import type {Manifest,Scope} from '../registry/version.ts'
 import {containsSecret} from '../registry/checks.ts'
-import {validatePackage,validatePublic} from '../registry/validation.ts'
+import {manifestBytes,validatePackage,validatePublic} from '../registry/validation.ts'
 import {checked,proof,release} from '../channel/publication.ts'
 
 type Row=Record<string,unknown>
@@ -68,7 +68,7 @@ export async function savePrivateSkillRecord(db:Connection,user:Actor,body:unkno
     ['business','tool'].includes(m.category) && item.material===(m.material_requirement??'required') &&
     [m.sources,m.dependencies,m.capabilities].every(list=>Array.isArray(list) && list.every(label)) &&
     (item.material==='required'||m.sources.length>0) && Array.isArray(m.datasets) &&
-    m.package_digest===digest(archive) && Buffer.byteLength(JSON.stringify(m))<=32768,invalid,400)
+    m.package_digest===digest(archive) && Buffer.byteLength(JSON.stringify(m))<=manifestBytes,invalid,400)
   for(const d of m.datasets) {
     fields(d,['database_id','data_version','author','source_digest','actions'])
     requireThat(label(d.database_id) && label(d.data_version) && label(d.author) && typeof d.source_digest==='string' &&

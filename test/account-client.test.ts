@@ -297,6 +297,16 @@ test('游客文件损坏后拒绝换号和联网，保留原文件以便恢复',
   assert.equal(await readFile(path,'utf8'),'{}')
 })
 
+test('游客客户端按指定格式取题，不改变分页操作号',async t=>{
+  const home=await privateHome(t)
+  for(const format of ['multi-blank-v1','written-v1','short-answer-v1']){
+    const input={...reading,format}
+    const response=await command(home,['guest-read',JSON.stringify(input),'--origin',origin],page)
+    assert.deepEqual(response.result,page)
+    assert.deepEqual(response.calls.at(-1).body,input)
+  }
+})
+
 test('直接调用客户端也拒绝附带会话正文或本机路径，不能用私库命令误导试读用户',async t=>{
   const home=await privateHome(t)
   for(const extra of [{content:'会话正文'},{scope:'C:/Users/alice/personal.pdf'},{uid:{text:'会话'}}]){

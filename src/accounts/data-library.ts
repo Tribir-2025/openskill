@@ -25,6 +25,10 @@ export async function savePrivateDataset(db:Connection,owner:string,input:unknow
     if(!Object.hasOwn(record,'question'))continue
     const q=record.question
     const format=(q as Row|null)?.format
+    if(format==='multi-blank-v1'){
+      questionShape(q as Parameters<typeof questionShape>[0],record.content as string)
+      continue
+    }
     if(format==='short-answer-v1' || format==='written-v1') {
       fields(q,['format','type','difficulty','topic_path','material','answer','scoring_rubric','explanation',
         'answer_explanation','origin_sha256','locator','authority_digest'],format==='written-v1'
@@ -83,7 +87,7 @@ export async function savePrivateDataset(db:Connection,owner:string,input:unknow
   }
   const archive=JSON.stringify(input)
   if(Buffer.byteLength(archive)>256*1024)
-    requireThat(records.length && records.every(r=>['choice-v1','short-answer-v1','written-v1'].includes(r.question?.format)),
+    requireThat(records.length && records.every(r=>['choice-v1','short-answer-v1','written-v1','multi-blank-v1'].includes(r.question?.format)),
       '超过 256 KiB 的数据集须整卷使用结构化题目',413)
   const source=digest(input)
   const check=await secretPatterns.run({digest:source,files:[{path:'dataset.json'}],read:()=>Buffer.from(archive)},

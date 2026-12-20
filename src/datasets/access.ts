@@ -6,7 +6,7 @@ import { access, recordQuery, reserveCurrent, confirm } from './trial.ts'
 import { label, projectRecord } from './hosting.ts'
 
 export type ScopeRequest = {binding_id:string,action:string,scope:string,uid?:string}
-export type ReadRequest = ScopeRequest & {operation:string,limit?:number,cursor?:string,format?:'choice-v1'|'short-answer-v1'|'written-v1'}
+export type ReadRequest = ScopeRequest & {operation:string,limit?:number,cursor?:string,format?:'choice-v1'|'short-answer-v1'|'written-v1'|'multi-blank-v1'}
 export type Delivery = 'prepare' | 'replay' | 'ordinary' | Readonly<{delivery_id:string,receipt_digest:string}>
 type Item = ReturnType<typeof projectRecord>
 export type Receiver = (payload:string)=>Promise<Item[]>|Item[]
@@ -144,7 +144,7 @@ export async function read(pool:Pool,owner:Owner,input:ReadRequest,receive:Recei
   input={...input}
   if (!valid(input,true) || !label(input.operation) || (input.cursor!==undefined && !label(input.cursor))) return denied
   const {limit=10,format} = input
-  if (format!==undefined && format!=='choice-v1' && format!=='short-answer-v1' && format!=='written-v1') return denied
+  if (format!==undefined && format!=='choice-v1' && format!=='short-answer-v1' && format!=='written-v1' && format!=='multi-blank-v1') return denied
   requireThat(Number.isInteger(limit) && limit>=1 && limit<=50,'请选择每页 1 至 50 条记录',400)
   return resourceTransaction(pool,clock,deadline,async (db,now)=>{
     const state = await check(db,owner,input,now)

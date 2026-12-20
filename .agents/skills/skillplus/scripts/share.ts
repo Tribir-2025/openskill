@@ -136,7 +136,7 @@ export function pack(raw:unknown) {
     source_digest:digest(dataset),actions:['read']}]:[]
   const manifest={skill_id,version,name,publisher,category,material_requirement,sources:sources.map(s=>clean(s)),
     package_digest:sha(archive),dependencies:[] as string[],capabilities:[] as string[],datasets}
-  check(Buffer.byteLength(JSON.stringify(manifest))<=32768)
+  check(Buffer.byteLength(JSON.stringify(manifest))<=60*1024)
   return {draft:{archive,manifest},dataset}
 }
 

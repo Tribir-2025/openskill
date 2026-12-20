@@ -26,7 +26,14 @@ type ChoiceOriginal=Choice & Evidence & {
   source_note?:{status:'source_only',page:number,answer_page:number,number:number,explanation:string}
   correct_ids:string[], printed_answer_digest?:string, explanation?:string, answer_explanation?:ShortAnswerOriginal['answer_explanation']
 }
-type Question = ChoiceOriginal | ShortAnswerOriginal | WrittenOriginal
+type Blank={index:number,options:Choice['options']}
+export type MultiBlank={
+  format:'multi-blank-v1',type:'multi_blank_choice',difficulty:Choice['difficulty'],topic_path:string[],blanks:Blank[]
+}
+type MultiBlankOriginal=MultiBlank & Evidence & {
+  correct_ids:string[],explanation:string,answer_explanation:ShortAnswerOriginal['answer_explanation']
+}
+type Question = MultiBlankOriginal | ChoiceOriginal | ShortAnswerOriginal | WrittenOriginal
 type QuestionReview = {reviewer:string,review_digest:string,rights_digest:string,answer_verified:boolean}
 type RecordInput = {uid:string, scope:string, content:string, question?:Question}
 export type Dataset = {database_id:string, data_version:string, author:string, records:RecordInput[]}
@@ -48,6 +55,30 @@ export function readable(content:unknown):content is string {
 
 const reason = '请核对题型、完整选项、权威答案、来源和独立审核凭证'
 
+// 题干引用课堂对话中的作答时，须有后续独立提问，且引文不能指明任何本题选项。
+function classroomStem(value:unknown,question:Question|undefined):value is string {
+  if(readable(value))return true
+  if(typeof value!=='string'||question?.format!=='choice-v1'||!Array.isArray(question.options))return false
+  const text=normal(value)
+  let quoted=false,unsafe=false
+  const rest=text.replace(/(老师的标准|学生可能给出的|最后得出)答案是:?([\p{Script=Han}\d、]{2,64})(?=[。,])/gu,
+    (match,_who,reply,offset)=>{
+      const follow=text.slice(offset+match.length)
+      if(!/。.{1,90}(?:是|方式|一项)[(【?]/u.test(follow))return match
+      quoted=true
+      if(!readable(reply)||/正确|选项|第[一二三四五六七八九十0-9]+项/u.test(reply)||question.options.some(o=>typeof o?.text!=='string'||reply.includes(normal(o.text))))unsafe=true
+      return reply
+    })
+  return quoted&&!unsafe&&readable(rest)
+}
+
+// 协议转换术语、标准系统配置文件名只在完整选项中识别，其他路径仍拒绝。
+function optionText(value:unknown):value is string {
+  if(readable(value))return true
+  return typeof value==='string' && (/^将(?:域名|主机名|MAC地址|IP地址)解析为(?:IP地址|MAC地址)$/u.test(value) ||
+    /^\/(?:etc|dev)\/[a-z]+(?:\.conf)?$/u.test(value) && /^(?:hostname|host\.conf|resolv\.conf|name\.conf)$/.test(value.split('/')[2]))
+}
+
 function exact(value:unknown,fields:string[]):boolean {
   return !!value && typeof value==='object' && !Array.isArray(value) &&
     Object.keys(value).length===fields.length && fields.every(key=>Object.hasOwn(value,key))
@@ -59,7 +90,7 @@ function normal(value:string) {
 
 function hasBody(v:unknown):v is string {
   return typeof v==='string' && v.isWellFormed() && !v.includes('\0') && !!normal(v) &&
-    !/(?:待补充|暂无详细解析|占位|已截断|\[truncated\])/iu.test(normal(v))
+    !/(?:待补充|暂无详细解析|占位(?!子|数|符(?:顶替|表示|指代))|已截断|\[truncated\])/iu.test(normal(v))
 }
 
 // 仅绑定受限迁移已核对的原件、修订、题面与原答。来源真实性和许可仍须独立复审。
@@ -68,7 +99,7 @@ export function printedAnswerDigest(q:ChoiceOriginal,stem:string) {
 }
 
 // 题面与判分依据同版冻结，原解析和独立详解分开核对，任何读取入口只投影可见字段。
-function publicQuestion(question:Question,review:QuestionReview,author:string,stem:string):Choice|ShortAnswer|Written {
+function publicQuestion(question:Question,review:QuestionReview,author:string,stem:string):Choice|MultiBlank|ShortAnswer|Written {
   requireThat(exact(review,['reviewer','review_digest','rights_digest','answer_verified']) &&
     label(review.reviewer) && normal(review.reviewer)!==normal(author) && review.answer_verified===true &&
     [review.review_digest,review.rights_digest].every(h=>typeof h==='string' && /^[a-f0-9]{64}$/.test(h)),reason)
@@ -76,13 +107,36 @@ function publicQuestion(question:Question,review:QuestionReview,author:string,st
 }
 
 // 仅做题型与内容检查，不能替代独立审核。复审前和交付时共用同一字段边界。
-export function questionShape(question:Question,stem:string):Choice|ShortAnswer|Written {
+export function questionShape(question:Question,stem:string):Choice|MultiBlank|ShortAnswer|Written {
   const common=['format','type','difficulty','topic_path','origin_sha256','locator','authority_digest']
-  requireThat(readable(stem) && label(question?.locator) && [question.origin_sha256,question.authority_digest]
+  requireThat(classroomStem(stem,question) && label(question?.locator) && [question.origin_sha256,question.authority_digest]
       .every(h=>typeof h==='string' && /^[a-f0-9]{64}$/.test(h)) &&
     ['easy','medium','hard'].includes(question.difficulty) &&
     Array.isArray(question.topic_path) && question.topic_path.length>=2 && question.topic_path.length<=12 &&
     question.topic_path.every(x=>label(x) && readable(x)),reason)
+  if(question.format==='multi-blank-v1'){
+    const {format,type,difficulty,topic_path,blanks,correct_ids,explanation,answer_explanation:d}=question
+    requireThat(exact(question,[...common,'blanks','correct_ids','explanation','answer_explanation']) &&
+      type==='multi_blank_choice' && Array.isArray(blanks) && blanks.length>=2 &&
+      Array.isArray(correct_ids) && correct_ids.length===blanks.length && !stem.includes('[图片#'),reason)
+    // 不同空可以有相同答案。每空独立核对顺序和四个选项，原答不进入题面。
+    const visible=blanks.map((blank,i)=>{
+      requireThat(exact(blank,['index','options']) && blank.index===i+1 &&
+        Array.isArray(blank.options) && blank.options.length===4 &&
+        blank.options.every((o,j)=>exact(o,['id','text']) && o.id===String.fromCharCode(65+j) &&
+          readable(o.text) && !o.text.includes('[图片#')) &&
+        new Set(blank.options.map(o=>normal(o.text))).size===4 &&
+        blank.options.some(o=>o.id===correct_ids[i]),reason)
+      return {index:blank.index,options:blank.options.map(({id,text})=>({id,text}))}
+    })
+    const body=normal([stem,...topic_path,...visible.flatMap(b=>b.options.map(o=>o.text))].join('\n'))
+    requireThat(hasBody(explanation) && exact(d,['status','version','original_answer','original_explanation','markdown']) &&
+      d.status==='ready' && d.version===1 && d.original_answer===correct_ids.join('；') &&
+      d.original_explanation===explanation && hasBody(d.markdown) &&
+      ![explanation,d.original_answer].some(v=>normal(v)===normal(d.markdown)) &&
+      ![explanation,d.markdown].some(v=>body.includes(normal(v))),reason)
+    return {format,type,difficulty,topic_path,blanks:visible}
+  }
   if(question.format==='short-answer-v1' || question.format==='written-v1'){
     const {format,type,difficulty,topic_path,material,answer,scoring_rubric,explanation,answer_explanation:detail}=question
     const split=Object.hasOwn(question,'sub_questions')
@@ -156,7 +210,7 @@ export function questionShape(question:Question,stem:string):Choice|ShortAnswer|
   requireThat(exact(question,[...common,'options','correct_ids',...notes,...(illustrated?['stem_image']:[])]) &&
     format==='choice-v1' && (type==='single_choice'||type==='multiple_choice') &&
     Array.isArray(options) && options.length>=2 && options.length<=26 &&
-    options.every((o,i)=>exact(o,['id','text']) && o.id===String.fromCharCode(65+i) && readable(o.text)) &&
+    options.every((o,i)=>exact(o,['id','text']) && o.id===String.fromCharCode(65+i) && optionText(o.text)) &&
     new Set(options.map(o=>normal(o.text))).size===options.length &&
     Array.isArray(correct_ids) && new Set(correct_ids).size===correct_ids.length &&
     (type==='single_choice' ? correct_ids.length===1 : correct_ids.length>=2) &&
@@ -188,9 +242,10 @@ export function qualityDigest(source_digest:string,record_digest:string,review?:
 export function projectRecord(row:Record<string,unknown>,source_digest:string,scope:string,author:string) {
   const {uid,content,question_json}=row
   const error='原件校验失败，请重新核对数据版本'
-  requireThat(label(uid) && readable(uid) && readable(content) && readable(scope),error)
+  requireThat(label(uid) && readable(uid) && readable(scope),error)
   const base={uid,content,source_digest}
   if (question_json===null) {
+    requireThat(readable(content),error)
     const hash=digest({uid,content,scope})
     requireThat(hash===row.record_digest && qualityDigest(source_digest,hash)===row.quality_digest,error)
     return base
@@ -200,6 +255,7 @@ export function projectRecord(row:Record<string,unknown>,source_digest:string,sc
   try {stored=JSON.parse(question_json)} catch {requireThat(false,error)}
   requireThat(exact(stored,['question','review']),error)
   const {question,review}=stored
+  requireThat(classroomStem(content,question),error)
   const hash=digest({uid,content,scope,question})
   requireThat(hash===row.record_digest && qualityDigest(source_digest,hash,review)===row.quality_digest,error)
   const item={...base,question:publicQuestion(question,review,author,content)}
@@ -238,7 +294,7 @@ export async function hostDataset(db:Connection,review:Review,input:Dataset) {
     const typed=Object.hasOwn(record??{},'question')
     requireThat(exact(record,typed ? ['uid','scope','content','question'] : ['uid','scope','content']) &&
       label(record.uid) && readable(record.uid) && label(record.scope) && readable(record.scope) &&
-      readable(record.content) && proof?.record_digest===digest(record) &&
+      classroomStem(record.content,record.question) && proof?.record_digest===digest(record) &&
       proof.complete===true && proof.safe_for_practice===true &&
       !seen.has(record.uid),'请提交完整且编号唯一的获准正文',400)
     if(typed) {

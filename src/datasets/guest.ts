@@ -45,7 +45,7 @@ export function guestRead(pool:Pool,id:string,request:GuestRead,receive:Receiver
   validate(input,['scope','operation','uid','cursor','limit','format'])
   const {scope,operation,uid,cursor,limit=10,format}=input
   requireThat(label(scope) && label(operation) && /^[a-zA-Z0-9_-]{1,64}$/.test(operation) && (uid===undefined || label(uid)) &&
-    (cursor===undefined || label(cursor)) && (format===undefined || format==='choice-v1' || format==='short-answer-v1' || format==='written-v1') &&
+    (cursor===undefined || label(cursor)) && (format===undefined || format==='choice-v1' || format==='short-answer-v1' || format==='written-v1' || format==='multi-blank-v1') &&
     Number.isInteger(limit) && limit>=1 && limit<=50,'请核对章节、操作号和分页参数',400)
   return transaction(pool,async db=>{
     const {principal,binding,scopes,publisher}=await guestBinding(db,id,input,clock,scope)

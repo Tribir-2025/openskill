@@ -6,6 +6,8 @@ import {publishers} from '../integration.ts'
 import inventory from '../../catalog/candidates.json' with {type:'json'}
 
 // 本期只接收可独立下载的单文件文本。内容授权、人物隐私及学科审核仍由发布方负责。
+// 课程可同时引用多个独立数据库，正文仍限 8 KiB，给宿主的 64 KiB 响应预留摘要空间。
+export const manifestBytes=60*1024
 const sections = ['材料来源','步骤','可选数据库','输出','示例','失败与恢复']
 
 export function validatePackage(text:string) {
@@ -40,7 +42,7 @@ export function validatePublic(text:string,manifest:Manifest) {
     [manifest.sources,manifest.dependencies,manifest.capabilities].every(list=>
       Array.isArray(list) && list.every(label)) &&
     Array.isArray(manifest.datasets) && manifest.datasets.every(d=>d && label(d.database_id) && label(d.data_version)) &&
-    Buffer.byteLength(JSON.stringify(manifest))<=32768,'请核对目录标识、版本、材料和字段长度')
+    Buffer.byteLength(JSON.stringify(manifest))<=manifestBytes,'请核对目录标识、版本、材料和字段长度')
   requireThat(!containsSecret([text,manifest]),'请移除凭据后再提交')
   const item=validatePackage(text)
   const {skill_id,version,category,publisher,material_requirement='required',package_digest}=manifest

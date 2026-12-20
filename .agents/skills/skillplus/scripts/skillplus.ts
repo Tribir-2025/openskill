@@ -74,7 +74,7 @@ export function client(scope:Scope,send:typeof fetch=fetch){
   const text=(bytes:Buffer)=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
   async function show(id:string){
     nameFor(id)
-    const item=entry(JSON.parse(text(await get('/v1/skills/'+id,{},33*1024))))
+    const item=entry(JSON.parse(text(await get('/v1/skills/'+id,{},64*1024))))
     check(item.skill_id===id)
     return item
   }
@@ -227,7 +227,7 @@ async function trial(read:boolean,origin:string,raw:string,send:typeof fetch){
     [input.app,input.channel,input.purpose,input.skill_id,input.version].every(segment) &&
     hash(input.package_digest) && hash(input.manifest_digest) && label(input.database_id),message)
   if(read)check(label(input.scope) && label(input.operation) && (input.uid===undefined||label(input.uid)) &&
-    (input.cursor===undefined||cursor(input.cursor)) && (input.format===undefined||input.format==='choice-v1') &&
+    (input.cursor===undefined||cursor(input.cursor)) && (input.format===undefined||input.format==='choice-v1'||input.format==='multi-blank-v1'||input.format==='written-v1'||input.format==='short-answer-v1') &&
     (input.limit===undefined||Number.isSafeInteger(input.limit)&&input.limit>0&&input.limit<=50),message)
   const result=await (await openSession(origin,send)).trial(read,input)
   const invalid='请核对数据库和本次试读结果。'

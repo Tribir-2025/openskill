@@ -15,7 +15,7 @@ function card(item:Page['items'][number]) {
   return `<article>
     <div class="meta"><span>${item.category==='tool'?'工具':'课程'}</span>v${escape(item.version)}</div>
     <h3>${escape(item.name)}</h3><code>${escape(item.skill_id)}</code>
-    <p>${requirement} · ${item.datasets.length?'关联 '+item.datasets.length+' 个需授权的数据库':'无关联数据库'}</p>
+    <p>${requirement} · ${item.datasets.length?'关联 '+item.datasets.length+' 个数据库':'无关联数据库'}</p>
     <a href="/v1/skills/${id}/${version}/package?${escape(query.toString())}" download="SKILL.md" aria-label="下载${escape(item.name)}的技能包">下载 SKILL.md ↓</a>
   </article>`
 }
