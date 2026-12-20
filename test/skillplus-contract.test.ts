@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
+import {execFileSync} from 'node:child_process'
+import {fileURLToPath} from 'node:url'
 import {client} from '../.agents/skills/skillplus/scripts/skillplus.ts'
 import {routes,type Handler} from '../src/routes.ts'
 import {database} from './database.ts'
@@ -47,21 +48,32 @@ test('SkillPlus 与当前服务端的目录、版本和下载摘要一致',async
   assert.equal(download.text,text)
 })
 
-test('受信宿主 v1 的调用路径与服务端注册表一致',t=>{
+test('受信宿主 v1 的每个操作都必须调用对应方法和服务端路由',t=>{
   const {handlers}=setup(t)
-  const source=readFileSync(new URL('../.agents/skills/skillplus/scripts/host_v1.py',import.meta.url),'utf8')
-  assert.match(source,/^API_VERSION = 1$/m)
-  const paths=new Set<string>()
-  for(const [,template] of source.matchAll(/"(\/v1\/[^"]+)"/g)){
-    const path=template.replaceAll(/\{[^}]+\}/g,':')
-    const variants=path==='/v1/tasks/:/:'?['renew','status','cancel'].map(a=>'/v1/tasks/:'+ '/'+a):
-      path==='/v1/resources/:'?['interview-papers','read','authorize'].map(a=>'/v1/resources/'+a):[path]
-    for(const p of variants) paths.add(p)
+  const requests=JSON.parse(execFileSync(process.platform==='win32'?'python':'python3',
+    ['-I','-B',fileURLToPath(new URL('./host_routes.py',import.meta.url))],{encoding:'utf8'}))
+  const task='a'.repeat(36)
+  const expected={
+    catalog:'GET /v1/catalog', resolve:'GET /v1/skills/math',
+    download:'GET /v1/skills/math/1/package',replay:'GET /v1/skills/math/1/replay',
+    bind:'POST /v1/bindings', binding:'GET /v1/bindings/'+task,login:'POST /v1/app/session',
+    grants:'POST /v1/grants/list',submit:'POST /v1/tasks',
+    renew:'POST /v1/tasks/'+task+'/renew',status:'POST /v1/tasks/'+task+'/status',
+    cancel:'POST /v1/tasks/'+task+'/cancel',read:'POST /v1/resources/read',
+    papers:'POST /v1/resources/interview-papers',authorize:'POST /v1/resources/authorize',
+    receipt:'POST /v1/resources/receipt'
   }
-  const supported=new Set([...handlers.keys()].filter(k=>k.includes(' /v1/')).map(k=>k.split(' ')[1].replace(/:\w+/g,':')))
-  for(const path of paths)assert.ok(supported.has(path),'服务缺少宿主路由 '+path)
-  for(const path of supported){
-    if(path.startsWith('/v1/trials/')||path==='/v1/database-offers/:/status')continue
-    assert.ok(paths.has(path),'请评估新增接口并同步 SkillPlus 或标明非宿主路由 '+path)
+  assert.deepEqual(requests,expected)
+  const actual=[...handlers.keys()].filter(k=>k.includes(' /v1/'))
+  const covered=new Set(['POST /v1/trials/inspect','POST /v1/trials/read','POST /v1/database-offers/:intent/status'])
+  for(const call of [...Object.values(expected),'POST /v1/database-offers/id/confirm']){
+    const matches=actual.filter(route=>{
+      const parts=route.split('/')
+      const values=call.split('/')
+      return parts.length===values.length && parts.every((p,i)=>p.startsWith(':')||p===values[i])
+    })
+    assert.equal(matches.length,1,'服务未唯一匹配 '+call)
+    covered.add(matches[0])
   }
+  assert.deepEqual(new Set(actual),covered,'请评估新接口并同步客户端或标明非宿主用途')
 })

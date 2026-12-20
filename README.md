@@ -107,4 +107,4 @@ curl -fsS 'http://127.0.0.1:8780/v1/catalog?channel=public&app=web&purpose=learn
 
 Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工具时只接受 config.json 中指定的发布者，默认使用 OpenSkill。可用只读挂载提供本地设置。
 
-每次推送和拉取请求都会运行 `node package-skillplus.ts --check`。检查对照已提交的技能源码、ZIP 和 SHA-256，验证客户端与服务端的目录、下载、宿主路径和绑定契约。发布时 `--release` 还会确认当前提交是远端 main。两个检查均只读。接口变更需同时完成整套测试和真实宿主联验。
+开发与发布检查需要 Python 3.11+ 的标准库。每次推送和拉取请求都会运行 `node package-skillplus.ts --check`。检查对照已提交的技能源码、ZIP 和 SHA-256，验证客户端与服务端的目录、下载、宿主路径和绑定契约。发布时 `--release` 还会确认当前提交是远端 main。两个检查均只读。接口变更需同时完成整套测试和真实宿主联验。
