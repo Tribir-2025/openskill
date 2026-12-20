@@ -54,7 +54,9 @@ export function validatePublic(text:string,manifest:Manifest) {
   const reserved=inventory.filter(entry=>entry.implementation_id===skill_id ||
     entry.package_digest===package_digest || entry.body_digest===item.body_digest)
   if (candidate || reserved.length || /^(official|utility)\./.test(skill_id)) {
-    requireThat(candidate && candidate.scope==='public' && version===candidate.version &&
+    // 数据修订也必须在目录逐个登记，原教学包与旧版本保持可核验。
+    const declared=candidate?.data_versions?.includes(version) && manifest.datasets.length>0
+    requireThat(candidate && candidate.scope==='public' && (version===candidate.version || declared) &&
       category===candidate.category && publisher===publishers[skill_id] && manifest.name===candidate.name &&
       material_requirement===candidate.material_requirement && package_digest===candidate.package_digest &&
       item.body_digest===candidate.body_digest && reserved.every(row=>row.catalog_id===skill_id),

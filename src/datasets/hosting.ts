@@ -45,7 +45,10 @@ export function readable(content:unknown):content is string {
   if (typeof content!=='string' || !content.isWellFormed() || !content.trim() || content.includes('\0')) return false
   // 限制可见字段中的本机来源路径，避免把个人目录交付给读者。保留分数、公式和公开链接。
   const path=/(?:^|[\s"'“‘(<【\[,:;=]|\p{Script=Han}(?=file:\/|[a-z]:[\\/]|~[\\/]|\\\\|\/(?:home|users|root|tmp|private|mnt|var)\/))(?:file:\/|[a-z]:[\\/]|~[\\/]|\\\\[^\\\s]+\\|\/(?:[^/\s]+\/|[^/\s]+\.[a-z0-9]{1,12}\b))/iu
-  if(path.test(content.normalize('NFKC')))return false
+  // 换行标签不属于目录名，指标列表中的单位分隔符也不构成本机路径。
+  const prose=content.normalize('NFKC').replace(/<br\s*\/?>/giu,' ')
+    .replace(/([A-Z]{2,}) +\/(?=[\p{Script=Han}]+、)/gu,'$1/')
+  if(path.test(prose))return false
   const text = normal(content)
   return !!text && !/(加载中|暂无详细解析|待补充|待完善|占位|已截断|内容不完整|\.{3,}$|\[truncated\])/iu.test(text) &&
     !/(?:答案|正确选项|解析|解答|解题思路|answer|explanation)(?:[:=】\]]|是|为)/iu.test(text) &&
@@ -58,6 +61,9 @@ const reason = '请核对题型、完整选项、权威答案、来源和独立�
 // 题干引用课堂对话中的作答时，须有后续独立提问，且引文不能指明任何本题选项。
 function classroomStem(value:unknown,question:Question|undefined):value is string {
   if(readable(value))return true
+  if(typeof value==='string' && question?.format==='written-v1' && question.type==='case_analysis' &&
+    /备选答案[：:]/u.test(value) && /从[^。]*选答案[a-z][~～][a-z]/u.test(value) &&
+    readable(value.replace(/备选答案[：:]/gu,'待选条目').replace(/(?:各选|备选)答案(?=[a-z][~～][a-z])/gu,'待选条目')))return true
   if(typeof value!=='string'||question?.format!=='choice-v1'||!Array.isArray(question.options))return false
   const text=normal(value)
   let quoted=false,unsafe=false
@@ -76,7 +82,7 @@ function classroomStem(value:unknown,question:Question|undefined):value is strin
 function optionText(value:unknown):value is string {
   if(readable(value))return true
   return typeof value==='string' && (/^将(?:域名|主机名|MAC地址|IP地址)解析为(?:IP地址|MAC地址)$/u.test(value) ||
-    /^\/(?:etc|dev)\/[a-z]+(?:\.conf)?$/u.test(value) && /^(?:hostname|host\.conf|resolv\.conf|name\.conf)$/.test(value.split('/')[2]))
+    /^\/(?:etc|dev)\/[a-z]+(?: *\.conf)?$/u.test(value) && /^(?:hostname|host\.conf|resolv\.conf|name\.conf)$/.test(value.split('/')[2].replace(/ +(?=\.conf$)/u,'')))
 }
 
 function exact(value:unknown,fields:string[]):boolean {
@@ -90,7 +96,7 @@ function normal(value:string) {
 
 function hasBody(v:unknown):v is string {
   return typeof v==='string' && v.isWellFormed() && !v.includes('\0') && !!normal(v) &&
-    !/(?:待补充|暂无详细解析|占位(?!子|数|符(?:顶替|表示|指代))|已截断|\[truncated\])/iu.test(normal(v))
+    !/(?:待补充|暂无详细解析|占位(?!物补|子|数|符(?:顶替|表示|指代))|已截断|\[truncated\])/iu.test(normal(v))
 }
 
 // 仅绑定受限迁移已核对的原件、修订、题面与原答。来源真实性和许可仍须独立复审。
@@ -151,7 +157,7 @@ export function questionShape(question:Question,stem:string):Choice|MultiBlank|S
     }
     requireThat(exact(question,split ? [...fields,'sub_questions'] : fields) &&
       (type==='short_answer' || (format==='written-v1' && (type==='essay' || type==='case_analysis'))) &&
-      readable(material) &&
+      classroomStem(material,question) &&
       exact(detail,['status','version','original_answer','original_explanation','markdown']) &&
       detail.status==='ready' && detail.version===1 && detail.original_answer===answer &&
       detail.original_explanation===explanation && [answer,scoring_rubric,explanation,detail.markdown].every(hasBody) &&
