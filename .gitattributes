@@ -1,0 +1,4 @@
+catalog/**/SKILL.md text eol=lf
+.agents/skills/skillplus/** text eol=lf
+skillplus.zip binary
+skillplus.zip.sha256 text eol=lf

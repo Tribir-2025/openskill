@@ -1,0 +1,297 @@
+import {createHash,randomBytes} from 'node:crypto'
+import {containsSecret} from './privacy.ts'
+import {homedir} from 'node:os'
+import {lstat,mkdir,mkdtemp,readFile,realpath,rename,rmdir,unlink,writeFile} from 'node:fs/promises'
+import {join} from 'node:path'
+import {setTimeout as sleep} from 'node:timers/promises'
+
+export class AccountError extends Error {}
+type Access={origin:string,access_token:string}
+type Mine={id:string,scan:string,manifest_digest:string}
+type Draft={manifest:Record<string,unknown>,archive:string}
+type Profile={id:string,role:'guest'|'author',permissions:string[]}
+const sha=(s:string)=>createHash('sha256').update(s).digest('hex')
+const fresh=()=>randomBytes(32).toString('base64url')
+const id=(s:string)=>/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(s)
+function check(value:unknown,message='请检查 OpenSkill 的服务地址、授权和网络'):asserts value {
+  if(!value)throw new AccountError(message)
+}
+function url(value:string) {
+  const parsed=new URL(value)
+  check(parsed.protocol==='https:'&&!parsed.username&&!parsed.password&&!parsed.search&&!parsed.hash)
+  return parsed
+}
+const unavailable='请联系管理员确认本站是否已开通注册和登录。你仍可下载公开技能。'
+export function guide(origin:string,datasets=false) {
+  const action=datasets?'登录 OpenSkill 并授权数据库':'登录 OpenSkill'
+  check(url(origin).origin===origin)
+  return '请注册或登录 OpenSkill 后再试。\n登录网址 '+origin+'/login\n'
+    +'1. 先查看本站是否开放注册或登录。如未开放，请联系管理员，你仍可下载公开技能。已开放时，新用户选择“注册”并完成验证，已有账号直接登录。\n'
+    +'2. 返回 Agent，发送“'+action+'”，在浏览器核对设备码和授权范围。\n'
+    +'3. 选择本次个人会话，或在本人终端带 --profile 重新发起刚才的操作。请勿在对话中发送验证码、密码或令牌。'
+}
+async function json(send:typeof fetch,path:string,options:RequestInit={},limit=512*1024) {
+  const response=await send(path,{...options,redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(12000)})
+  const chunks:Buffer[]=[]
+  let size=0
+  if(response.body)for await(const part of response.body){
+    size+=part.length
+    check(size<=limit)
+    chunks.push(Buffer.from(part))
+  }
+  let data
+  try {data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)))}
+  catch {check(false,'未收到有效回复，请核对服务地址')}
+  check(data && typeof data==='object' && !Array.isArray(data))
+  return {status:response.status,data}
+}
+
+// 每个宿主用户各建一个实例，未登录时不使用共享缓存，也不向公开目录附送身份。
+export function session(origin:string,send:typeof fetch=fetch,credentials?:Access) {
+  return createSession(origin,send,credentials,false)
+}
+
+function createSession(origin:string,send:typeof fetch,credentials:Access|undefined,personal:boolean) {
+  check(url(origin).origin===origin)
+  if(credentials)check(credentials.origin===origin && typeof credentials.access_token==='string' &&
+    /^[a-zA-Z0-9._~+/-]+=*$/.test(credentials.access_token) && credentials.access_token.length<=8185,
+    '登录凭据与当前服务不一致，请在正确的服务上重新登录')
+  let guest=credentials||personal?undefined:fresh()
+  function signedIn(datasets=false) {check(credentials,guide(origin,datasets))}
+  const datasetHelp='若要授权数据库，请向 Agent 发送“登录 OpenSkill 并授权数据库”，或在个人终端使用 login --datasets，随后用新会话的 --profile 重试。'
+  async function request(path:string,body?:object,datasets=path.startsWith('/me/dataset')){
+    const trial=path==='/trials/inspect'||path==='/trials/read'
+    if(trial)check(personal&&!credentials,'请在个人终端使用游客试读命令，不要附带登录会话。')
+    else if(path!=='/account')signedIn(datasets)
+    if(body)check(!containsSecret(body),'请先移除凭据再上传')
+    if(!credentials&&!guest)guest=await storedGuest(origin)
+    const authorization=credentials?'Bearer '+credentials.access_token:'Guest '+guest
+    // 整卷读回另含审核历史。其他接口保持原响应上限。
+    const fullDataset=!body && path.startsWith('/me/datasets/') && id(path.slice('/me/datasets/'.length))
+    const {data,status}=await json(send,origin+'/v1'+path,{method:body?'POST':'GET',headers:{authorization,
+      ...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})},fullDataset?2304*1024:undefined)
+    if(trial && status===403){
+      if(data.code!=='guest_trial_expired')throw new AccountError('请核对当前公开技能、数据库及试读范围。')
+      const reason='本库的 7 天游客试用已到期，游客不能继续读取或付款。'
+      if(data.login_url!==origin+'/login')throw new AccountError(reason+unavailable)
+      throw new AccountError(reason+'\n请注册或登录 OpenSkill。登录网址 '+origin+'/login\n'+
+        '1. 新用户选择“注册”并完成验证，已有账号直接登录。也可选择用第三方账号授权登录 OpenSkill。两个账号独立，登录不会合并。\n'+
+        '2. 返回原应用重新授权，核对数据库和最新价格，由本人确认是否购买。请勿在对话中发送验证码、密码或令牌。')
+    }
+    if(trial && (status===404 || status===409))
+      throw new AccountError('请刷新公开技能版本，核对试读范围和原查询参数。')
+    if(status===401)throw new AccountError(data.login_url===origin+'/login'?guide(origin,datasets):unavailable)
+    if(status===403 && !body && path.startsWith('/me/datasets'))
+      throw new AccountError('请核对当前会话的 dataset:read 权限。'+datasetHelp)
+    if(status===403)throw new AccountError('请核对当前作者、技能归属和本次操作的授权范围')
+    if(status===404)throw new AccountError('请从当前账号的私库选择已有版本')
+    if(status===413 && path==='/me/datasets')throw new AccountError('请核对数据大小，整卷结构化题目上限 2 MiB，其他数据上限 256 KiB。')
+    if(status===409)throw new AccountError('请核对版本、扫描结果和审核进度，再用原操作重试')
+    check(status===200)
+    check(!containsSecret(data) && (!guest || !JSON.stringify(data).includes(guest)),'回复可能含有凭据，已停止展示。请联系管理员核对该记录。')
+    return data
+  }
+  async function account(datasets=false):Promise<Profile> {
+    const user=await request('/account',undefined,datasets)
+    check(user.role===(guest?'guest':'author') && /^[a-f0-9]{64}$/.test(user.id) &&
+      Array.isArray(user.permissions) && user.permissions.every((s:unknown)=>typeof s==='string'))
+    if(guest)check(user.id===sha(JSON.stringify(['openskill:guest:v1',guest])))
+    return {id:user.id,role:user.role,permissions:user.permissions}
+  }
+  async function allow(scope:string){
+    const datasets=scope.startsWith('dataset:')
+    signedIn(datasets)
+    const current=await account(datasets)
+    check(current.permissions.includes(scope),'请重新授权 SkillPlus，缺少 '+scope+' 权限。'+(datasets?datasetHelp:''))
+    return current
+  }
+  return {
+    account,allow,
+    trial(read:boolean,input:object){
+      // 将查询冻结为仅含公开标识的普通对象。直接调用客户端也不能附送正文或私有路径。
+      const allowed=['app','channel','purpose','skill_id','version','package_digest','manifest_digest','database_id']
+      if(read)allowed.push('scope','operation','uid','cursor','limit','format')
+      const query=Object.fromEntries(Object.entries(input))
+      const path=/(?:^|[\s"'“‘(<【\[,;=]|\p{Script=Han})(?:file:\/|[a-z]:[\\/]|~[\\/]|\\\\[^\\\s]+\\|\/(?:home|users|root|tmp|private|mnt|var)\/)/iu
+      check(!read || (typeof query.operation==='string' && /^[a-zA-Z0-9_-]{1,64}$/.test(query.operation)),
+        '请用不超过 64 位的字母、数字、下划线或短横线作为试读操作号。')
+      check(Object.entries(query).every(([field,v])=>allowed.includes(field) && (field==='limit'
+        ? Number.isSafeInteger(v) && v>0 && v<=50
+        : typeof v==='string' && v.length>0 && v.length<=512 && v.trim()===v && v.isWellFormed() &&
+          !/[\x00-\x1f\x7f]/.test(v) && !path.test(v))) && !containsSecret(query),
+        '仅可发送试读标识和分页参数，请移除正文、凭据和个人路径。')
+      return request(read?'/trials/read':'/trials/inspect',query)
+    },
+    async saveData(data:unknown){
+      const user=await allow('dataset:write')
+      check(data && typeof data==='object' && (data as {author:string}).author===user.id,
+        '请先核对当前登录账号和数据作者。')
+      return request('/me/datasets',data)
+    },
+    async datasets(after?:string){
+      signedIn(true)
+      check(!after || id(after),'请使用数据集返回的下一页标识')
+      return request('/me/datasets'+(after?'?after='+after:''))
+    },
+    async data(key:string){
+      signedIn(true)
+      check(id(key),'请核对数据集编号')
+      return request('/me/datasets/'+key)
+    },
+    async submitData(key:string,source_digest:string){
+      await allow('dataset:submit')
+      check(id(key)&&/^[a-f0-9]{64}$/.test(source_digest),'请核对数据集和来源摘要')
+      return request('/me/datasets/'+key+'/submit',{source_digest})
+    },
+    async withdrawData(key:string){
+      await allow('dataset:submit')
+      check(id(key),'请核对数据集审核编号')
+      return request('/me/dataset-reviews/'+key+'/withdraw',{})
+    },
+    async mine(after?:string):Promise<{items:Mine[],next:string|null}> {
+      signedIn()
+      check(!after||id(after),'请使用私库返回的下一页标识')
+      return request('/me/skills'+(after?'?after='+after:''))
+    },
+    async reuse(key:string):Promise<Mine&Draft> {
+      signedIn()
+      check(id(key),'请核对私库版本编号')
+      const item=await request('/me/skills/'+key)
+      check(item.id===key && typeof item.archive==='string' && Buffer.byteLength(item.archive)<=8192 &&
+        sha(item.archive)===item.manifest?.package_digest,'取回的版本摘要不符，请重试')
+      return item
+    },
+    async save(data:Draft):Promise<Mine> {
+      await allow('library:write')
+      check(typeof data.archive==='string' && Buffer.byteLength(data.archive)<=8192 &&
+        sha(data.archive)===data.manifest?.package_digest,'正文有变化，请重新打包')
+      return request('/me/skills',{archive:data.archive,manifest:data.manifest})
+    },
+    async submit(key:string,manifest_digest:string,scope:{channel:string,app:string,purpose:string}){
+      await allow('publication:submit')
+      check(id(key) && /^[a-f0-9]{64}$/.test(manifest_digest),'请核对拟提审的私库版本和清单摘要')
+      return request('/me/skills/'+key+'/submit',{manifest_digest,channel:scope.channel,app:scope.app,purpose:scope.purpose})
+    },
+    async withdraw(key:string) {
+      await allow('publication:submit')
+      check(id(key),'请核对待审核编号')
+      return request('/me/reviews/'+key+'/withdraw',{})
+    }
+  }
+}
+
+export async function deviceLogin(origin:string,send:typeof fetch,display:(text:string)=>void,
+  wait:(ms:number)=>Promise<void>=sleep,datasets=false):Promise<Access> {
+  check(url(origin).origin===origin)
+  const settings=await json(send,origin+'/v1/account/login')
+  check(settings.status!==503,unavailable)
+  const {issuer,client_id}=settings.data
+  check(settings.status===200 && settings.data.login_url===origin+'/login' && typeof issuer==='string' && url(issuer).href===issuer &&
+    typeof client_id==='string' && /^[a-zA-Z0-9_.-]{1,128}$/.test(client_id),'请管理员核对登录服务与设备授权配置')
+  const post=(endpoint:string,params:Record<string,string>)=>json(send,issuer+'/protocol/openid-connect/'+endpoint,
+    {method:'POST',body:new URLSearchParams({client_id,...params})})
+  const scope='library:read library:write publication:submit'+(datasets?' dataset:read dataset:write dataset:submit':'')
+  const result=await post('auth/device',{scope})
+  const {user_code,verification_uri,device_code,expires_in,interval=5}=result.data
+  check(result.status===200 && typeof verification_uri==='string' &&
+    url(verification_uri).origin===url(issuer).origin && typeof user_code==='string' &&
+    /^[a-zA-Z0-9-]{4,32}$/.test(user_code) && typeof device_code==='string' && device_code.length>0 &&
+    Number.isSafeInteger(interval) && interval>0 && Number.isSafeInteger(expires_in) && expires_in>0,
+    '请核对设备授权地址和验证码')
+  display('请打开 '+verification_uri+' 。如无账号请先注册。仅为你发起的登录输入 '+user_code+
+    ' ，核对 SkillPlus 的技能'+(datasets?'和数据库':'')+'私库读写和提审权限后授权。完成后返回 Agent。')
+  const until=Date.now()+Math.min(900,expires_in)*1000
+  let delay=interval*1000
+  while(Date.now()+delay<until){
+    await wait(delay)
+    if(Date.now()>=until)break
+    const {status,data}=await post('token',{grant_type:'urn:ietf:params:oauth:grant-type:device_code',device_code})
+    if(status===400 && data.error==='authorization_pending')continue
+    if(status===400 && data.error==='slow_down'){delay+=5000;continue}
+    if(status===400 && data.error==='access_denied')throw new AccountError('已取消授权，没有上传内容。')
+    check(status===200 && data.token_type==='Bearer' && typeof data.access_token==='string' &&
+      Number.isSafeInteger(data.expires_in) && data.expires_in>0 && data.expires_in<=900,
+      '设备授权未完成，请重新发起 SkillPlus 登录。')
+    return {origin,access_token:data.access_token}
+  }
+  throw new AccountError('验证码已过期，请重新发起 SkillPlus 登录。')
+}
+
+
+async function privateDirectory(path:string){
+  const dir=await lstat(path)
+  check(dir.isDirectory() && !dir.isSymbolicLink() && (process.platform==='win32' ||
+    (dir.uid===process.getuid?.() && !(dir.mode & 0o077))),'请使用仅当前用户可访问的 SkillPlus 目录')
+  return path
+}
+async function personalRoot(create:boolean){
+  const root=join(await realpath(homedir()),'.skillplus')
+  if(create)await mkdir(root,{mode:0o700,recursive:true})
+  return privateDirectory(root)
+}
+async function privateFile(path:string){
+  const item=await lstat(path)
+  check(item.isFile() && item.nlink===1 && item.size<16384 && (process.platform==='win32' ||
+    (item.uid===process.getuid?.() && !(item.mode & 0o077))),'请检查个人登录文件权限')
+  return path
+}
+
+// 个人命令按服务源隔离游客。先完成私有目录内的写入，再原子发布整个非空目录。
+// 并发首建只采用胜出者，损坏、链接、无权限均不可当成新用户。
+async function storedGuest(origin:string){
+  try {
+    const root=await personalRoot(true)
+    const slot=join(root,'guest-'+sha(origin))
+    try {await lstat(slot)}
+    catch(e){
+      if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e
+      const staging=await mkdtemp(join(root,'.pending-'))
+      const path=join(staging,'identity.json'),key=fresh()
+      try {
+        await writeFile(path,JSON.stringify({origin,key,checksum:sha(JSON.stringify([origin,key]))}),
+          {flag:'wx',mode:0o600})
+        await rename(staging,slot)
+      }catch(e){
+        await unlink(path).catch(()=>{})
+        await rmdir(staging).catch(()=>{})
+        if(!['EEXIST','ENOTEMPTY','EPERM','EACCES'].includes((e as NodeJS.ErrnoException).code??''))throw e
+      }
+    }
+    const path=await privateFile(join(await privateDirectory(slot),'identity.json'))
+    const value=JSON.parse(await readFile(path,'utf8'))
+    check(value?.origin===origin && typeof value.key==='string' && /^[\w-]{43}$/.test(value.key) &&
+      Buffer.from(value.key,'base64url').toString('base64url')===value.key &&
+      value.checksum===sha(JSON.stringify([origin,value.key])))
+    return value.key as string
+  }catch{
+    throw new AccountError('无法读取本人的游客身份，请检查个人目录权限或恢复原游客文件。')
+  }
+}
+
+// 仅保存短期访问令牌。每次登录使用独立引用，命令行不携带口令或令牌。
+async function file(origin:string,profile:string,create=false){
+  check(/^[0-9a-f]{32}$/.test(profile),'请用登录时返回的个人会话编号')
+  const path=join(await personalRoot(create),sha(origin)+'-'+profile+'.json')
+  return create?path:privateFile(path)
+}
+export async function login(origin:string,send:typeof fetch,display:(text:string)=>void,datasets=false){
+  const access=await deviceLogin(origin,send,display,sleep,datasets)
+  const user=await session(origin,send,access).account(datasets)
+  const profile=randomBytes(16).toString('hex')
+  await writeFile(await file(origin,profile,true),JSON.stringify(access),{flag:'wx',mode:0o600})
+  return {...user,profile,message:'已登录。下一条私库命令使用 --profile '+profile+' ，请重新发起原操作。'}
+}
+export async function openSession(origin:string,send:typeof fetch,profile?:string,datasets=false){
+  if(profile===undefined)return createSession(origin,send,undefined,true)
+  try{
+    const access=JSON.parse(await readFile(await file(origin,profile),'utf8'))
+    check(access && typeof access==='object')
+    return session(origin,send,access)
+  }
+  catch {throw new AccountError(guide(origin,datasets))}
+}
+export async function logout(origin:string,profile?:string){
+  check(profile,'请明确指定本次登录的个人会话编号')
+  await unlink(await file(origin,profile))
+  return {message:'已清除本地授权。需要立即撤销服务端授权时请进入账号页。'}
+}

@@ -1,0 +1,12 @@
+{
+  "name": "openskill",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=26" },
+  "scripts": { "test": "node --test", "start": "node src/server.ts", "task-worker": "node src/task-worker.ts" },
+  "dependencies": {
+    "fastify": "5.12.10",
+    "pg": "8.23.1"
+  }
+}

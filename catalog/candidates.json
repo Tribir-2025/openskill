@@ -1,0 +1,74 @@
+[
+  {
+    "catalog_id": "official.quiz-drill",
+    "implementation_id": "official.quiz-drill",
+    "version": "1.0.1",
+    "scope": "public",
+    "category": "tool",
+    "name": "题库练习",
+    "publisher": "",
+    "material_requirement": "required",
+    "package_digest": "3fedcebf8df3a30ff0eef0aa5b9ac809777e8dc304a02af015cc46b41ecaa93b",
+    "body_digest": "f91fa912046e5041621506c4f8f9099a9727a8c7e2365b73e8ddad16f37d010e"
+  },
+  {
+    "catalog_id": "official.mindmap-generator",
+    "implementation_id": "utility.mindmap-generator",
+    "version": "0.1.3+openskill.1",
+    "scope": "public",
+    "category": "tool",
+    "name": "脑图生成",
+    "publisher": "",
+    "material_requirement": "required",
+    "package_digest": "f8f3e41ccda37ccf5d3c6d396f138d6813bafaa8ea1b192bcc4fa79494c08218",
+    "body_digest": "5566d80bce368910916b84ea97459ccded47c8b101cfb02732861946957c25c3"
+  },
+  {
+    "catalog_id": "official.demonstration-creator",
+    "implementation_id": "utility.demonstration-creator",
+    "version": "0.1.3",
+    "scope": "public",
+    "category": "tool",
+    "name": "演示生成",
+    "publisher": "",
+    "material_requirement": "optional",
+    "package_digest": "5f828be503486304ce05f2de92eeed3197d66c18144ca817d56dc0139043636e",
+    "body_digest": "c9fbb025f515bf7b641c5575eef2cb0513284f1f483fc126709bb5d585b7d963"
+  },
+  {
+    "catalog_id": "official.course-notes",
+    "implementation_id": "utility.course-notes",
+    "version": "0.2.3",
+    "scope": "public",
+    "category": "tool",
+    "name": "网课摘要",
+    "publisher": "",
+    "material_requirement": "required",
+    "package_digest": "e30e9d60ef8397e4b2d0dad00190ec278ab6a332c9fbcfbc0819fa980861503b",
+    "body_digest": "959e333c54d4641322d91735c8776678c9020a799ce3758f8b7ab2ada478ba84"
+  },
+  {
+    "catalog_id": "official.csrc-computer-exam",
+    "implementation_id": "official.csrc-computer-exam",
+    "version": "1.0.20",
+    "scope": "public",
+    "category": "business",
+    "name": "国考笔试-证券期货基础知识",
+    "publisher": "",
+    "material_requirement": "optional",
+    "package_digest": "f9593d8e57533c153b835f062b226369f33a9cc5daa9d3031e236b3ac45464a3",
+    "body_digest": "cbeb2193cdf77e73f9287990baf3bd17ab558e82b8846da07e2ba21e8bc77e49"
+  },
+  {
+    "catalog_id": "official.ruankao-architect",
+    "implementation_id": "official.ruankao-exam",
+    "version": "1.5.18",
+    "scope": "public",
+    "category": "business",
+    "name": "软考高级－系统架构设计师",
+    "publisher": "",
+    "material_requirement": "optional",
+    "package_digest": "38a700e7802b11568046dd45dc123d8c6972f09a5d9630ba7cf5a297434bc06e",
+    "body_digest": "1c0463948d0a3023fee2964a46a34d7cb97bcac6e3f337bea5d6d3f732c3e7b6"
+  }
+]
