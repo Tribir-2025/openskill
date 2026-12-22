@@ -7,6 +7,8 @@
   "scripts": { "test": "node --test", "start": "node src/server.ts", "task-worker": "node src/task-worker.ts" },
   "dependencies": {
     "fastify": "5.12.10",
-    "pg": "8.23.1"
+    "openai": "7.80.0",
+    "pg": "8.23.1",
+    "toad-cache": "3.7.4"
   }
 }

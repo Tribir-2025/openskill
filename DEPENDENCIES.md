@@ -88,3 +88,11 @@ ClamAV 与 Keycloak 为独立部署的外部服务，仓库只接协议，不打
 | thread-stream@4.2.1 | [mcollina/thread-stream](https://github.com/mcollina/thread-stream/tree/aed8d4c37feef1d97d8b2f5c959c6d89e9656329) | 2021-03-05 | 2026-11-09 | 262 | 33 | MIT | 74/74 | a61f2b53f274953d607f23fbde2863e0348aa8a25c527492320387ae5fc6f61d |
 | toad-cache@3.7.4 | [kibertoad/toad-cache](https://github.com/kibertoad/toad-cache/tree/6020c6ceff2eb8f3a58fc506f62e22cc99e418d6) | 2023-04-02 | 2026-12-01 | 20 | 5 | MIT | 4/7 | fb7f029bae841d6c98fe234c8fa171c1dce6b287a7c4cf9295f772771a30ffc4 |
 | xtend@4.0.2 | [Raynos/xtend](https://github.com/Raynos/xtend/tree/37816c0e2e25da2901d584442235946d5cd8c80d) | 2012-05-23 | 2020-08-10 | 307 | 40 | MIT | 7/7 | bd22a01d43c799be7bb53dfa9e775b132045e39525e51efb977528a00041ba48 |
+
+## 数据服务依赖复核（2026-12-22）
+
+- PostgreSQL 驱动 pg 8.23.1、进程内缓存 toad-cache 3.7.4、模型客户端 openai 7.80.0 沿用既有核验记录并在配置加载时比对声明版本。没有用未审核的自然语言生成 SQL 运行时连接数据库。
+- [Tencent/WeKnora](https://github.com/Tencent/WeKnora/releases/tag/v0.9.1) v0.9.1，发布提交 71c32af9273482e0dad013d0e3bea2f4d719516c。公开页面约 38.2k Star、5.4k Fork，早期 9 月样本约 26.1k 和 3.5k。两期比例接近，增量显著，未取得完整仓龄、逐日曲线和独立签名证明。核对官方组织、仓库、发行记录、镜像标签、构建提交及层摘要，热度不构成放行依据。
+- 镜像索引 sha256:66f26e5349b41acb7c683c32c3bd066121b6b931008b66c2f92304f51d84b426。Linux amd64 清单 sha256:10d54c8d022b1fd852a4a3b7e23b5a4d5fddb002614c4e94fbc3280820141e1d。选取词典、配置、迁移、可执行程序与许可证。归档和解包文件共 552 项经校验及 ClamAV 检查未告警。没有运行原始镜像安装脚本或入口脚本。未选层、恶意逻辑、未知风险与运行时行为不在病毒扫描保证范围。
+- 程序及依赖 310 个公开版本条目中 27 个命中 OSV 记录，适用性尚未全部排除。禁止上线、分发或导入真实数据。容器无外网、无业务库、无主机控制挂载，非特权只读根目录。测试模型经定向代理，仅合成文档与测试问题。SQLite 向量检索使用内置 sqlite-vec 和本机词法向量，镜像缺少 FTS5，关键词索引关闭。旧版资料需重建索引。
+- [DB-GPT](https://github.com/eosphoros-ai/DB-GPT/tree/v0.8.3) 与 [WrenAI](https://github.com/Canner/WrenAI/tree/wren-v0.19.0) 仅登记候选版本和隔离状态，未安装运行时，未配置业务库连接。更换模型或增加独立向量引擎前须单独复核来源、依赖、许可与数据范围。

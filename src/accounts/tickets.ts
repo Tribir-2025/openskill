@@ -71,6 +71,12 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
   }
 
   return {
+    canManage(request) {
+      try {
+        const c=claims(request)
+        return c.kind==='member_task' && c.action==='submit' && verified.has(c.iss) && label(c.session)
+      } catch {return false}
+    },
     deadline(request) {
       const c=claims(request)
       requireThat(c.kind!=='app_session',mismatch)
@@ -92,6 +98,7 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
       // 绑定号唯一指向已冻结的任务、渠道、用途、技能和库。取绑定本身不返回题面。
       const verifiedDelivery=c.kind==='resource_verified' && verified.has(c.iss)
       requireThat(c.iss!=='openskill' && (c.kind==='resource'||verifiedDelivery) && label(c.binding_id) &&
+        (target.scope===undefined || (target.projection===c.projection && target.selection===c.selection && target.search_digest===c.search_digest && (!target.projection || verifiedDelivery))) &&
         c.binding_id===target.binding_id && label(c.scope) && (c.uid===null || label(c.uid)) &&
         (target.scope===undefined || (target.scope===c.scope && (target.uid??null)===c.uid)),mismatch)
       return {owner:principal(c),expires_at:c.exp*1000,verifiedDelivery}
@@ -121,6 +128,7 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
       const c=claims(request)
       requireThat(c.iss!=='openskill' && c.kind==='member_task' && label(c.session) && c.action===target.action,mismatch)
       if(target.action==='submit') {
+        if(target.input.capability==='data.manage.v1')requireThat(verified.has(c.iss),mismatch)
         requireThat(c.iss===target.input.app && c.digest===digest(target.input),mismatch)
       } else {
         requireThat(c.digest===digest({task_id:target.task_id}),mismatch)

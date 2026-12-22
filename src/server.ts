@@ -165,6 +165,8 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
         ON CONFLICT(delivery_id) DO UPDATE SET closed_at=excluded.closed_at,deadline=excluded.deadline,
           reserved=excluded.reserved,source_id=excluded.source_id,obtained_at=excluded.obtained_at,consumed=excluded.consumed`)
       await db.query('EXPLAIN UPDATE database_entitlement SET remaining=remaining WHERE FALSE')
+      await db.query(`EXPLAIN INSERT INTO resource_usage_v1(delivery_id,actor_hash,database_hash,source_digest,uid_hash,bytes,obtained)
+        VALUES ('','','','','',1,0) ON CONFLICT DO NOTHING`)
       await db.query(`EXPLAIN INSERT INTO resource_cursor(cursor_id,query_key,position)
         SELECT cursor_id,query_key,position FROM resource_cursor WHERE FALSE
         ON CONFLICT(query_key,position) DO UPDATE SET position=excluded.position`)

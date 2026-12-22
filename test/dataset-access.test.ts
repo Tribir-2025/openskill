@@ -921,3 +921,19 @@ test('简答题缺少权威依据、答前泄漏或解析错配时拒绝托管',
   }
   assert.equal(sqlite.prepare('SELECT count(*) n FROM hosted_dataset').get()?.n,0)
 })
+
+test('完整交付按唯一回执记录覆盖量，未确认和重放均不增加',async t=>{
+ const {bind,read,send,sqlite}=await setup(t,async()=>({owner,expires_at:start+week,verifiedDelivery:true}),structured)
+ const q={...await bind(),operation:'meter',limit:1}
+ const frame=await read(q)
+ const usage=()=>sqlite.prepare('SELECT count(*) n FROM resource_usage_v1').get()?.n
+ assert.equal(usage(),0)
+ for(let i=0;i<2;i++){
+  assert.equal((await send('/v1/resources/receipt',{...q,...receipt(frame)})).body.status,'confirmed')
+  assert.equal(usage(),1)
+ }
+ const stored=sqlite.prepare('SELECT * FROM resource_usage_v1').get()!
+ assert.equal(stored.uid_hash,digest(['teacher','bank','a']))
+ assert.ok(Number(stored.bytes)>0)
+ assert.doesNotMatch(JSON.stringify(stored),/比较|分数|correct_ids|fractions/)
+})

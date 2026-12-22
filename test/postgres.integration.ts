@@ -1,3 +1,4 @@
+import {channel} from '../src/integration.ts'
 import {sample} from './standalone.ts'
 import { spawn, execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -107,11 +108,11 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
     datasets:[{database_id:'bank',data_version:'v1',author:'teacher',source_digest,actions:['read']}]}
   const seed = (s:string)=>exec('SET search_path TO '+schema+';\n'+s)
   const bind = async (app:string) => {
-    const scope = {channel:'public',app,purpose:'learn'}
+    const scope = {channel,app,purpose:'learn'}
     const owner = {host:app,subject:'u',owner_version:1}
     const identity={owner,session:app}
     seed(`INSERT INTO principal_link VALUES ('${app}','u',1,'principal',1);
-      INSERT INTO dataset_grant VALUES ('${app}','principal','${app}','math','1','bank','v1',1,'learn','task','read',1900000000000,NULL,0,'u',1,'public');`)
+      INSERT INTO dataset_grant VALUES ('${app}','principal','${app}','math','1','bank','v1',1,'learn','task','read',1900000000000,NULL,0,'u',1,'${channel}');`)
     await trusted.publish({...scope,manifest_digest:digest(manifest),rank:1,reviewed:true,permitted:true},manifest,sample('math'))
     const selected = {...scope,skill_id:'math',version:'1',package_digest:manifest.package_digest}
     const page=await api.catalog({...scope,limit:1})
@@ -167,7 +168,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   let logical=at
   const worker=service(pool,()=>logical)
   const target={skill_id:'math',capability:'outline'}
-  const original=await worker.submit('web',{...target,channel:'public',app:'web',purpose:'learn',
+  const original=await worker.submit('web',{...target,channel,app:'web',purpose:'learn',
     version:'1',package_digest:manifest.package_digest,operation:'timeout',input_ref:'approved-input'})
   const staleLease=(await worker.claimTask(target))!
   logical=staleLease.expires_at
@@ -185,7 +186,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   await assert.rejects(worker.renewTask(active))
   assert.equal((await worker.taskReceipt(active)).state,'cancelled')
   const equalLease=service(pool,()=>logical,{leaseMs:60_000,lifetimeMs:60_000})
-  const checked=await equalLease.submit('web',{...target,channel:'public',app:'web',purpose:'learn',
+  const checked=await equalLease.submit('web',{...target,channel,app:'web',purpose:'learn',
     version:'1',package_digest:manifest.package_digest,operation:'recheck',input_ref:'approved-input'})
   let starts=0,verified=0
   const port={
@@ -478,7 +479,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   const visitor=digest('合成游客')
   let visitorTime=at
   const guestApi=httpService(runtime,()=>visitorTime)
-  const inspect={app:'web',channel:'public',purpose:'learn',skill_id:'math',version:'1',
+  const inspect={app:'web',channel,purpose:'learn',skill_id:'math',version:'1',
     package_digest:manifest.package_digest,manifest_digest:digest(manifest),database_id:'bank'}
   await administration(pool,()=>visitorTime).openTrial({...inspect,operation:'open',scopes:['chapter'],
     expires_at:1900000000000},{confirmed:true,evidence_digest:digest('已审核')})
@@ -667,7 +668,7 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
   const manifest={skill_id:'fractions',version:'v1',name:'分数练习',publisher:'平台测试',category:'tool',sources:[],
     package_digest:digest(archive),dependencies:[],datasets:[{database_id:data.database_id,data_version:data.data_version,
       author:owner,source_digest:digest(data),actions:['read']}],capabilities:[]}
-  const scope={channel:'public',purpose:'learn',app:'web'}
+  const scope={channel,purpose:'learn',app:'web'}
   const repeat=<T>(work:()=>Promise<T>)=>Promise.all([work(),work()])
   const {transaction}=await import('../src/db.ts')
   try {
@@ -698,7 +699,7 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
       admin(`REVOKE SELECT(${columns}) ON ${table} FROM ${role}; GRANT SELECT ON ${table} TO ${role};`)
     }
     // 只在临时隔离角色逐一撤权，确认读权限仍在也不能掩盖缺少的写权限。
-    for(const permission of ['UPDATE(started_at) ON database_trial','INSERT ON database_query',
+    for(const permission of ['UPDATE(started_at) ON database_trial','INSERT ON resource_usage_v1','INSERT ON database_query',
       'UPDATE(obtained_at) ON delivery','UPDATE(remaining) ON database_entitlement',
       'UPDATE(position) ON resource_cursor','UPDATE(lock_hint) ON pricing','INSERT ON offer',
       'UPDATE(state) ON database_order',

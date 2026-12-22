@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto'
 import {selectMethods,withAssist,AssistError} from './assist.ts'
-import {exportDraft} from './share.ts'
+import {exportDraft,previewDelta} from './share.ts'
 import {AccountError,login,logout,openSession} from './account.ts'
 import {parseArgs} from 'node:util'
 import {isAbsolute,join,resolve} from 'node:path'
@@ -255,9 +255,40 @@ export async function run(args:string[],send:typeof fetch=fetch){
     app:{type:'string',default:'web'},purpose:{type:'string',default:'learn'}
   }})
   const [cmd,id]=positionals
+  if(cmd==='data-preview'){
+    const base=v['base-file']
+    check(positionals.length===2&&base&&!v.profile&&!v.origin,'请提供原库与本地增量文件')
+    const local=async(name:string)=>{
+      const info=await lstat(name)
+      check(info.isFile()&&!info.isSymbolicLink()&&info.size<=32*1024*1024,'请核对本机数据文件')
+      const bytes=await readFile(name)
+      return {value:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)),hash:sha(bytes)}
+    }
+    const input=await local(id)
+    return {...previewDelta((await local(base)).value,input.value),reviewed:input.hash}
+  }
   check(v['base-file']===undefined || cmd==='pack','仅 pack 可指定原库回执文件')
   check((v.base===undefined && v['base-digest']===undefined) || ['data-append','data-cancel'].includes(cmd),
     '请使用 data-append 向原库追加，或用 data-cancel 取消暂存')
+  if(cmd==='data-intent'){
+    check(positionals.length===2 && !v.profile && !v.origin,'请提供本地待核对的数据操作文件')
+    const file=await lstat(id)
+    check(file.isFile() && !file.isSymbolicLink() && file.size<=65536,'请核对输入文件')
+    const data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await readFile(id)))
+    const action=data?.action
+    check(['query','inspect','create','update','grant','revoke','rollback','artifact'].includes(action),'请核对操作')
+    const canonical=(x:unknown)=>sha(JSON.stringify(x,(_,item)=>item && typeof item==='object'&&!Array.isArray(item)?
+      Object.fromEntries(Object.keys(item).sort().map(k=>[k,item[k]])):item))
+    const op=action==='artifact'?data.op:action
+    if(action==='artifact')check(['stage','promote','rollback','withdraw','grant','revoke','describe','play','source','chunk'].includes(op),'请核对演示操作')
+    const write=!['query','inspect','play','source','chunk','describe'].includes(op)
+    const upload=action==='create'||action==='update'
+    if(upload)check(label(data.title)&&typeof data.content==='string'&&data.content.trim()&&data.content.length<=400,'请核对文档')
+    return {action,op,write,input_ref:canonical(data),bytes:file.size,reviewed:action==='create'?canonical([data.title,data.content]):canonical(data),
+      ...(['source','play'].includes(data.scope)?{scope:data.scope}:{}),
+      ...(hash(data.doc)||segment(data.doc)?{doc:data.doc}:{}),...(hash(data.sha)?{sha:data.sha}:{}),...(hash(data.target_sha)?{target_sha:data.target_sha}:{}),...(hash(data.base_sha)?{base_sha:data.base_sha}:{}),
+      ...(Number.isSafeInteger(data.epoch)?{epoch:data.epoch}:{}),...(segment(data.reader)?{reader:data.reader}:{})}
+  }
   if(cmd==='guest-inspect'||cmd==='guest-read'){
     check(positionals.length===2 && v.profile===undefined,'请提供试读查询参数，不要附带登录会话。')
     return trial(cmd==='guest-read',originOf(v.origin),id,send)

@@ -59,11 +59,22 @@ INSERT INTO pg_temp.os_write_access VALUES
   ('database_entitlement',NULL,'remaining'),
   ('delivery','*','closed_at,deadline,reserved,source_id,obtained_at,consumed'),
   ('resource_cursor','*','position'),
+  ('resource_usage_v1','*',NULL),
   ('database_order','*','state'),
   ('native_charge','order_id,merchant_id,app_id,expires_at,next_attempt',NULL),
   ('guest_task','task_id,session_digest,operation,request_digest,skill_id,version,capability,input_ref,state,owner_digest,delivery_host',
     'operation,state'),
   ('guest_credential','*',NULL);
+
+-- 只有显式执行隔离扩展迁移后，这些附加关系才存在。仅核对其已有权限。
+INSERT INTO pg_temp.os_write_access
+SELECT ext.* FROM (VALUES
+  ('synthetic_document_v1','*','epoch,kb,knowledge,body_sha'),
+  ('synthetic_history_v1','*',NULL),('synthetic_reader_v1','*',NULL),('synthetic_change_v1','*',NULL),
+  ('artifact_object_v1','*','engine,scanned'),('artifact_head_v1','*','sha,epoch,withdrawn'),
+  ('artifact_acl_v1','*',NULL),('artifact_event_v1','*',NULL),('artifact_ticket_v1','*',NULL)
+) AS ext(relation,ins,upd)
+WHERE to_regclass(format('%I.%I',current_schema(),ext.relation)) IS NOT NULL;
 
 -- 发现越权整笔退出，不替换旧权限。列检查同时覆盖表级、列级及 PUBLIC 授权。
 SELECT NOT EXISTS (
@@ -72,7 +83,7 @@ SELECT NOT EXISTS (
   LEFT JOIN pg_temp.os_write_access w ON w.relation=c.relname
   WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r'
     AND (has_table_privilege(:'os_runtime',c.oid,'TRUNCATE,TRIGGER')
-      OR (c.relname NOT IN ('guest_credential','dataset_append_part') AND has_table_privilege(:'os_runtime',c.oid,'DELETE'))
+      OR (c.relname NOT IN ('guest_credential','dataset_append_part','synthetic_reader_v1','artifact_acl_v1','artifact_ticket_v1') AND has_table_privilege(:'os_runtime',c.oid,'DELETE'))
       OR (has_column_privilege(:'os_runtime',c.oid,a.attnum,'INSERT')
           AND w.ins IS DISTINCT FROM '*' AND a.attname::text <> ALL(string_to_array(coalesce(w.ins,''),',')))
       OR (has_column_privilege(:'os_runtime',c.oid,a.attnum,'UPDATE')
@@ -111,7 +122,7 @@ SELECT format('GRANT %s%s ON %I.%I TO %I', verb,
   CASE WHEN cols='*' THEN '' ELSE '('||cols||')' END, current_schema(),relation,:'os_runtime')
 FROM pg_temp.os_write_access
 CROSS JOIN LATERAL (VALUES ('INSERT',ins),('UPDATE',upd)) AS rights(verb,cols)
-WHERE cols IS NOT NULL \gexec
+WHERE cols IS NOT NULL AND relation !~ '^(synthetic_|artifact_)' \gexec
 
 -- 接口可创建待处理记录、同值重试和取消。仅执行方可写任务结果，仅入账方可确认到账。
 CREATE OR REPLACE FUNCTION check_runtime_transition() RETURNS trigger

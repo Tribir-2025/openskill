@@ -1,3 +1,4 @@
+import {proofIssuer} from '../src/integration.ts'
 import {sample} from './standalone.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -90,9 +91,9 @@ test('v5_t07 仅第一题、外部自报、非冻结版本均无评价资格', a
   const proof = {binding_id:binding.binding_id, completed:true, authoritative_answer:true,
     version:'1', package_digest:manifest.package_digest, task_id:'learn1', event_id:'e1'}
   assert.equal(await api.eligible('external',proof),false)
-  assert.equal(await api.eligible('trusted-app',{...proof,completed:false}),false)
-  assert.equal(await api.eligible('trusted-app',{...proof,version:'2'}),false)
-  assert.equal(await api.eligible('trusted-app',proof),true)
+  assert.equal(await api.eligible(proofIssuer,{...proof,completed:false}),false)
+  assert.equal(await api.eligible(proofIssuer,{...proof,version:'2'}),false)
+  assert.equal(await api.eligible(proofIssuer,proof),true)
 })
 
 test('v5_t07 任务号、跨访客、凭证过期均不可取用或取消，原会话可续领，迟到结果丢弃', async () => {

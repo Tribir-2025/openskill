@@ -576,3 +576,49 @@ test('授权列表只接受绑定查询参数的专用票据，不能换任务�
   now+=60000
   assert.equal((await send(ticket(signed))).statusCode,401)
 })
+
+import {channel as dataChannel} from '../src/integration.ts'
+import providers from '../src/data-providers.json' with {type:'json'}
+test('同一数据请求在受信 REST、任务和 MCP 一致，签名禁止替换，模型不能写',async t=>{
+  const {pool,sqlite}=database()
+  const app=buildApp(pool,keys,()=>start)
+  t.after(async()=>{await app.close();sqlite.close()})
+  const contract=providers.contract
+  const command={action:'query',question:'2025 年的题量？',dataset:{task_id:'t',binding_id:'b',scope:'s'}}
+  const payload={...contract,app:'web',channel:dataChannel,operation:'a'.repeat(36),package_digest:digest(contract),
+    input_ref:digest(command),command}
+  const headers=memberTicket('submit',payload)
+  const call=(url:string,body:object,h=headers)=>app.inject({method:'POST',url,headers:h,payload:body})
+  const rest=await call('/v1/data/manage',payload)
+  assert.equal(rest.statusCode,200,rest.body)
+  assert.equal(rest.json().state,'clarify')
+  assert.deepEqual((await call('/v1/tasks',payload)).json(),rest.json())
+  assert.equal((await call('/v1/data/manage',{...payload,operation:'b'.repeat(36)})).statusCode,403)
+  const rpc={jsonrpc:'2.0',id:1,method:'tools/list'}
+  assert.ok((await call('/mcp',rpc)).json().result.tools.some((x:any)=>x.name==='data.query'))
+  const tool=(args:object)=>call('/mcp',{...rpc,method:'tools/call',params:{name:'data.query',arguments:args}},memberTicket('submit',args))
+  assert.deepEqual((await tool(payload)).json().result.structuredContent,rest.json())
+  const write={action:'revoke',doc:'b'.repeat(64)}
+  assert.equal((await tool({...payload,command:write,input_ref:digest(write)})).json().result.isError,true)
+})
+
+test('同一签名下批读逐项校验，无授权项不得影响其他结果，不可夹写',async t=>{
+ const {pool,sqlite}=database()
+ const app=buildApp(pool,keys,()=>start)
+ t.after(async()=>{await app.close();sqlite.close()})
+ const contract=providers.contract
+ async function send(items:object[]){
+   const command={action:'batch',items}
+   const payload={...contract,app:'web',channel:dataChannel,operation:'a'.repeat(36),package_digest:digest(contract),input_ref:digest(command),command}
+   return app.inject({method:'POST',url:'/v1/data/manage',headers:memberTicket('submit',payload),payload})
+ }
+ const item={action:'query',question:'2025年题量？',dataset:{task_id:'t',scope:'s',binding_id:'b'}}
+ const valid=await send([item,{...item,question:'单选题题量？'}])
+ assert.equal(valid.statusCode,200,valid.body)
+ assert.equal(valid.json().items[0].state,'clarify')
+ assert.equal(valid.json().items[1].error,401)
+ sqlite.exec("INSERT INTO principal_link VALUES ('web','u',1,'p',1)")
+ assert.equal((await send([{...item,question:'单选题题量？'}])).json().items[0].error,403)
+ assert.equal((await send([item,{action:'revoke'}])).statusCode,400)
+ assert.equal((await send(Array(33).fill(item))).statusCode,400)
+})

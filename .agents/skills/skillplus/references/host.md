@@ -6,3 +6,17 @@
 - Signer 根据应用已核实的身份和有效期在进程内签发短期票据。只在受信进程读取 OPENSKILL_SIGNING_KEY。不要将私钥或票据放进命令行、会话、日志、个人授权目录或技能包。
 - Client 支持 login、grants、bind、task 和 delivery。传入宿主异常构造器 error(status_code) 和 account_required(login_url)。交付按 binding、fetch、confirm 顺序，在确认前复核当前身份、题面与摘要。拒绝、超时和回执不一致时不得交付或自动重试。禁止通用代理和备用直连。
 - 同一发布版本完整分发两个入口。受信入口不改变个人 Agent 的安装、账号权限、默认渠道或运行依赖。接口不兼容时新增版本并联验。
+
+### 受信数据接口 v1
+
+Python 入口为 host_v1.py。用 Client.manage(payload, token) 或专用 async with client.data_session() as session 复用 TLS 传输，由 DataManager(app=app, channel=channel, client=session, sign=signer) 包装。每次重新签发 member_task 的 submit 票据，约束完整请求摘要，禁止共享个人会话。REST POST /v1/data/manage 与 /v1/tasks 的 data.manage.v1 兼容。MCP 的 data.query 只向已核验宿主展示，接受 query、inspect，拒绝写和可交付凭据。宿主注入签名，模型只使用经过校验的引用。业务服务端在转出参数前须按当前用途筛选。
+
+query 传 question，可带 dataset 的 binding_id、scope、task_id 或 document 的 doc、epoch。create、update 要先确认标题及正文摘要。update 再带 doc、epoch、base_sha。grant、revoke 指定 doc、epoch、reader。冲突后复查，不改操作号重传不同内容。engine 和 version 标识回执，clarify 表示需要澄清。个人作者操作由安装目录外的可信发行摘要 archive_sha256 校验后复用既有 CLI。终态拒绝会停止，不转向其他服务。
+
+同一主体可调用 query_many，最多 32 项 inspect 或单库统计，按序返回独立结果或 error 状态，拒绝夹带写入。对比查询提供 datasets 数组和明确统计条件，以发布者、原库、稳定 UID 去重，另列差异数。联合查询同时指定 document、dataset，用中文分号分开文档问题和统计条件。各来源分开核权，模型不会收到统计输入。没有证据时保留 no_evidence，禁止补写结论。
+
+文档恢复使用 rollback，提交 doc、epoch、base_sha、target_sha 和完整操作的核对摘要。只接受本人的历史版本，恢复时清除旧读者。演示操作以 artifact 为 action，op 为 stage、promote、describe、play、source、chunk、grant、revoke、withdraw 或 rollback。所有变更先用 data-intent 核对命令摘要。读者用 read_artifact 校验同一 doc、epoch、sha 的所有片段，播放缺省只取得 scene-v1 帧。独立申请 source 权限才能读取源码。不要执行源码或把票据传给模型。仅支持预审登记过的隔离演示包。
+
+写操作首次签名前由宿主保存 operation。等待处理、断线重试均复用原号与原请求。create 的 reviewed 使用标题与内容摘要。update、rollback、grant、revoke 及制品变更使用完整命令摘要。题库增量上传使用文件原始字节摘要。任何收件人、用途、版本、代次或基线改动均须重新确认。
+
+用 DataManager.query_tool(command) 通过 MCP 调用只读工具，client 参数使用 Client 实例。JSON-RPC 响应须匹配本次请求号及操作，签名只放在传输层。批读使用数据接口，不能将播放凭据、作者操作、支付或审批送入 MCP。

@@ -199,3 +199,36 @@ export async function exportDraft(input:string,root?:string,baseFile?:string) {
     message:base?'仅写入本机。使用 data-append 追加增量，回读整库摘要与草稿一致后再提审。':
       '仅保存到本机。请分别核对拟公开正文和私有数据，再决定是否上传。'}
 }
+
+// 本机预检只显示摘要和计数，服务端提交时仍从权威版本重新校验。
+export function previewDelta(original:any,delta:any) {
+  if(original?.dataset){
+    const {id,source_digest,head_id,dataset}=original
+    check(typeof id==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)&&
+      (!head_id||head_id===id)&&source_digest===digest(dataset)&&delta?.append_to?.id===id&&
+      delta.append_to.source_digest===source_digest,'请核对原库回执、当前头版本和目标库摘要')
+    original=dataset
+  }else check(!delta?.append_to,'请用完整回执预览追加')
+  check(original&&delta&&typeof original.author==='string'&&original.author.trim()&&
+    original.author===delta.author&&typeof original.database_id==='string'&&original.database_id.trim()&&
+    original.database_id===delta.database_id&&typeof original.data_version==='string'&&typeof delta.data_version==='string'&&
+    original.data_version!==delta.data_version&&Array.isArray(original.records)&&Array.isArray(delta.records)&&
+    delta.records.length>0,'请确认相同作者、同一原库和不同版本')
+  const known=new Map<string,string>()
+  let conflicts=0,skipped=0,added=0
+  for(const source of [original,delta]){
+    for(const row of source.records){
+      check(typeof row?.uid==='string'&&row.uid.trim()&&row.uid.trim()===row.uid,'请核对稳定题号')
+      const hash=digest(row)
+      const seen=known.get(row.uid)
+      if(source===original)check(!seen,'原库重号，请先核对')
+      else if(!seen)added++
+      else if(seen===hash)skipped++
+      else conflicts++
+      if(!seen)known.set(row.uid,hash)
+    }
+  }
+  return {base_digest:digest(original),normalized_digest:digest(delta),delta_digest:digest(delta.records),
+    added,skipped,conflicts,commit:added>0&&conflicts===0&&known.size<=65536,records:known.size,
+    database_id:original.database_id,version:delta.data_version}
+}

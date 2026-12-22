@@ -124,17 +124,20 @@ export function page(rows:Row[],convert:(r:Row)=>Row) {
   return {items:rows.slice(0,25).map(convert),next:rows.length>25?rows[24].id:null}
 }
 
+import {gate} from '../data-policy.ts'
 export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
   return (permission:string,work:(db:Connection,user:Actor,req:Request)=>Promise<unknown>)=>async(req:Request)=>{
+    const input={...req,body:structuredClone(req.body),params:structuredClone(req.params),query:structuredClone(req.query)}
     const user=await auth(req)
     permit(user,permission,clock)
-    return transaction(pool,async db=>{
+    return gate(pool).run(['account',user.id],permission.endsWith(':read')?'read':'write',()=>transaction(pool,async db=>{
+      permit(user,permission,clock)
       if(permission==='review:decide')await staff(db,user)
-      const result=await work(db,user,req)
+      const result=await work(db,user,input)
       permit(user,permission,clock)
       return result
-    })
+    }))
   }
 }
 

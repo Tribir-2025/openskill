@@ -131,6 +131,14 @@ class Catalog:
         )
 
 
+def _data_error(factory, code):
+    """兼容宿主 v1 的四类异常，原协议状态单独保留，绝不转发响应正文。"""
+    status=403 if code in (401,403,404,410) else 409 if code in (400,409,413,422) else 503 if code in (408,429) or code>=500 else 502
+    error=factory(status)
+    if hasattr(error,"__dict__"):
+        error.data_status=code
+    return error
+
 class Client:
     """操作集合固定，不接受任意请求路径。异常由宿主注入，避免转发敏感回包。"""
 
@@ -151,6 +159,18 @@ class Client:
             # 登录地址只认配置的独立站同源固定入口，不转发上游消息或任意跳转。
             target = self._origin + "/login"
             raise self._account_required(target if data.get("login_url") == target else None) from None
+
+    async def manage(self, payload, token):
+        return await self._signed_post("/v1/data/manage", payload, token)
+
+    @asynccontextmanager
+    async def data_session(self, concurrency=32):
+        """每个服务和事件循环建一个专用会话。只有传输连接复用，签名、账号和请求逐次传入。"""
+        if type(concurrency) is not int or not 1 <= concurrency <= 128:
+            raise ValueError("请核对并发数")
+        transport = self._transport or httpx.AsyncHTTPTransport(trust_env=False, retries=0)
+        async with transport:
+            yield DataSession(self, transport, concurrency)
 
     async def bind(self, intent, token):
         return await self._signed_post("/v1/bindings", intent, token)
@@ -204,11 +224,13 @@ class Client:
                 "Authorization": "Bearer " + token.get_secret_value(), "Accept-Encoding": "identity",
             }) as response:
                 # 一页至多 20 条单章节授权，按 512 字符标签的 JSON 转义上界预留。
-                limit = {"/v1/grants/list": 512 * 1024, "/v1/bindings": 64 * 1024}.get(path, 4096)
+                limit = {"/mcp": 131072, "/v1/data/manage": 65536, "/v1/grants/list": 512 * 1024, "/v1/bindings": 64 * 1024}.get(path, 4096)
                 return await self._receive(response, limit)
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
-            if code == 400 and path == "/v1/grants/list":
+            if path == "/v1/data/manage":
+                raise _data_error(self._error,code) from None
+            elif code == 400 and path == "/v1/grants/list":
                 status = 409
             elif code in (401, 403, 404, 410):
                 status = 403
@@ -269,3 +291,273 @@ class _Delivery:
             **payload, "delivery_id": delivery_id, "receipt_digest": digest,
         }) as response:
             return json.loads(await self._receive(response, 4096, guide=False))
+
+
+class DataSession:
+    def __init__(self, client, transport, concurrency):
+        self._api = client
+        self._transport = transport
+        self._limit = asyncio.Semaphore(concurrency)
+
+    async def manage(self, payload, token):
+        # 直接用 HTTPX 的传输接口，无共享 Cookie、隐式代理或自动跳转。
+        req = httpx.Request("POST", self._api._origin + "/v1/data/manage", json=payload,
+            headers={"Authorization":"Bearer "+token.get_secret_value(), "Accept-Encoding":"identity"},
+            extensions={"timeout":dict(connect=4, read=20, write=5, pool=4)})
+        try:
+            async with asyncio.timeout(25), self._limit:
+                response = await self._transport.handle_async_request(req)
+                try:
+                    response.request = req
+                    return await self._api._receive(response, 65536)
+                finally:
+                    await response.aclose()
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            raise _data_error(self._api._error,code) from None
+        except (TimeoutError, httpx.RequestError):
+            status = 503
+        raise self._api._error(status)
+
+"""仅负责版本化数据任务与短文档打包。传入已校验的 SkillPlus 客户端和宿主签发回调。"""
+from hashlib import sha256
+from uuid import uuid4
+import json
+
+CONTRACT = {"skill_id":"data-management","version":"1.0.0","purpose":"learn","capability":"data.manage.v1"}
+
+def content_digest(value):
+    raw = json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(",",":"),allow_nan=False)
+    return sha256(raw.encode()).hexdigest()
+
+def pack_document(title, markdown):
+    if not title.strip() or len(title)>128 or not markdown.strip() or len(markdown)>400:
+        raise ValueError("请核对短文档标题与内容长度")
+    return {"title":title,"content":markdown}, content_digest([title,markdown])
+
+def prepare(app, channel, command, operation=None, reviewed=None):
+    command=json.loads(json.dumps(command,allow_nan=False))
+    if command["action"] in ("grant","revoke","update","rollback") or (command["action"]=="artifact" and command.get("op") not in ("describe","play","source","chunk")):
+        if reviewed!=content_digest(command):
+            raise ValueError("请确认本次操作、版本、用途和摘要")
+    if command["action"] in ("create","update"):
+        _, expected=pack_document(command["title"],command["content"])
+        if command["action"]=="create" and reviewed!=expected:
+            raise ValueError("请先核对要上传的文档摘要")
+    return dict(**CONTRACT,app=app,channel=channel,package_digest=content_digest(CONTRACT),
+                operation=operation or str(uuid4()),input_ref=content_digest(command),command=command)
+
+def validate_reply(c, result):
+    def require(value):
+        if not value:
+            raise ValueError("请核对数据回执的版本、用途和资源")
+    require(isinstance(result,dict) and result.get("version")==1)
+    engine=result.get("engine")
+    action=c["action"]
+    if action=="batch":
+        items=result.get("items")
+        require(engine=="batch" and isinstance(items,list) and len(items)==len(c["items"]))
+        for index,v in enumerate(items):
+            if isinstance(v,dict) and set(v)=={"error"}:
+                require(v["error"] in (400,401,403,404,409,413,422,429,503))
+            else:
+                validate_reply(c["items"][index],v)
+        return
+    if action=="query":
+        if engine=="router":
+            require(result.get("state")=="clarify")
+            return
+        joint=bool(c.get("document") and c.get("dataset") and any(x in c["question"] for x in ";；"))
+        require((engine=="combined")==joint)
+        require((engine=="comparison")==bool(c.get("datasets")))
+        if engine=="comparison":
+            require(c.get("datasets") and len(result.get("summaries",[]))==len(c["datasets"]) and type(result.get("distinct")) is int)
+            return
+        if engine in ("statistics","combined"):
+            require(c.get("dataset") and type(result.get("metrics",{}).get("total")) is int)
+            if engine=="statistics":
+                require(not c.get("document") or not any(x in c["question"] for x in ";；"))
+                return
+            result=result.get("evidence",{})
+            require(isinstance(result,dict))
+        else:
+            require(engine=="wiki")
+        doc=c.get("document",{})
+        require(doc and doc.get("doc")==result.get("doc") and doc.get("epoch")==result.get("epoch"))
+        require(result.get("state") in ("answered","no_evidence"))
+        return
+    if action=="artifact":
+        require(engine=="artifact" and result.get("doc")==c["doc"])
+        op=c["op"]
+        if op=="stage":
+            require(result.get("state")=="staged" and result.get("sha")==content_digest(c["bundle"]))
+        elif op not in ("chunk","describe","play","source"):
+            require(result.get("epoch")==c["epoch"]+1 and result.get("state")==op)
+            if "sha" in c:require(result.get("sha")==c["sha"])
+        elif op!="describe":require(result.get("epoch")==c["epoch"])
+        return
+    require(engine=="wiki")
+    if action=="create":
+        require(result.get("state")=="accepted" and result.get("sha256")==content_digest([c["title"],c["content"]])
+                and re.fullmatch("[a-f0-9]{64}",result.get("doc","")))
+        return
+    require(c.get("doc")==result.get("doc"))
+    state=result.get("state")
+    if action=="inspect":
+        require(state in ("processing","ready","failed","index_pending") and type(result.get("epoch")) is int)
+        return
+    if action in ("update","rollback"):
+        if state in ("failed","processing"):return
+        require(result.get("sha256")== (c.get("target_sha") or content_digest([c["title"],c["content"]])))
+    require(state=={"update":"updated","rollback":"restored"}.get(action,action) and result.get("epoch")==c["epoch"]+1)
+
+async def manage_data(client, sign, request):
+    payload=json.loads(json.dumps(request,allow_nan=False))
+    ticket=sign(payload)
+    result=json.loads(await client.manage(payload,ticket))
+    validate_reply(payload["command"],result)
+    return result
+
+# 调用方提供受信宿主、登录配置和已校验安装目录。Agent 只选择操作和已审核的内容。
+class DataManager:
+    def __init__(self, *, app=None, channel=None, client=None, sign=None,
+                 installation=None, origin=None, profile=None, archive_sha256=None):
+        self.app=app
+        self.channel=channel
+        self.client=client
+        self.sign=sign
+        self.installation=installation
+        self.archive_sha256=archive_sha256
+        self.origin=origin
+        self.profile=profile
+
+    async def execute(self, action, *, resource=None, reviewed=None, operation=None, **fields):
+        if resource in ('dataset','skill') and action!='query':
+            return await self._author(resource,action,reviewed,**fields)
+        if action not in ('query','create','inspect','update','grant','revoke','artifact','rollback') or resource not in (None,'document','dataset'):
+            raise ValueError("请核对资源和操作")
+        if not all((self.app,self.channel,self.client,self.sign)):
+            raise ValueError("请配置受信的 SkillPlus 宿主")
+        if (action in ('create','update','rollback','grant','revoke') or (action=='artifact' and fields.get('op') in
+                ('stage','promote','grant','revoke','withdraw','rollback'))) and not operation:
+            raise ValueError("首次写入前请保存操作号，超时或等待索引时使用同一操作号")
+        req=prepare(self.app,self.channel,dict(action=action,**fields),operation,reviewed)
+        return await manage_data(self.client,self.sign,req)
+
+    async def read_artifact(self, doc, epoch, sha, *, scope="play"):
+        """返回经过核验的单个文件。播放器只消费受限的 JSON，源码保留为不可执行文本。"""
+        if scope not in ("play","source"):
+            raise ValueError("请确认演示用途")
+        receipt=await self.execute("artifact",doc=doc,epoch=epoch,op=scope)
+        count=receipt.get("count")
+        if (receipt.get("doc")!=doc or receipt.get("scope")!=scope or receipt.get("epoch")!=epoch
+                or receipt.get("sha")!=sha or type(count) is not int or not 1<=count<=120):
+            raise ValueError("请核对演示版本")
+        parts=[]
+        for index in range(count):
+            part=await self.execute("artifact",doc=doc,epoch=epoch,op="chunk",
+                                    ticket=receipt["ticket"],index=index)
+            content=part.get("content")
+            if (part.get("epoch")!=epoch or part.get("doc")!=doc or part.get("sha")!=sha
+                    or part.get("count")!=count or part.get("index")!=index or not isinstance(content,str)
+                    or sha256(content.encode()).hexdigest()!=part.get("digest")):
+                raise ValueError("分段内容已改变")
+            parts.append(content)
+        text="".join(parts)
+        if sha256(text.encode()).hexdigest()!=receipt["sha256"]:
+            raise ValueError("请核对文件摘要")
+        return json.loads(text) if scope=="play" else text
+
+    async def query_tool(self, command):
+        """只读 MCP。令牌通过 HTTP 请求头提供，不进入工具参数、结果或终端输出。"""
+        if (not self.sign or not self.app or not self.channel or not isinstance(self.client,Client)
+                or not isinstance(command,dict) or command.get("action") not in ("inspect","query")):
+            raise ValueError("请为只读数据工具配置受信的 SkillPlus 客户端")
+        payload=prepare(self.app,self.channel,command)
+        ticket=self.sign(payload)
+        call={"jsonrpc":"2.0","method":"tools/call","id":str(uuid4()),
+              "params":{"name":"data.query","arguments":payload}}
+        envelope=json.loads(await self.client._signed_post("/mcp",call,ticket))
+        reply=envelope.get("result")
+        if (envelope.get("id")!=call["id"] or envelope.get("jsonrpc")!="2.0" or "error" in envelope
+                or not isinstance(reply,dict) or reply.get("isError") or not isinstance(reply.get("structuredContent"),dict)):
+            raise ValueError("请核对当前身份、版本与数据工具授权")
+        result=reply["structuredContent"]
+        validate_reply(payload["command"],result)
+        return result
+
+    async def query_many(self, commands):
+        """同一受信主体的小批只读。保留顺序、逐项状态和单次签名，文档推理及变更独立调用。"""
+        if not self.sign or not self.client or not self.app or not self.channel:
+            raise ValueError("请配置已授权宿主")
+        items=json.loads(json.dumps(commands,allow_nan=False))
+        if not isinstance(items,list) or not 1<=len(items)<=32 or any(
+            not isinstance(i,dict) or i.get("action") not in {"inspect","query"} or
+            "document" in i or "datasets" in i for i in items):
+            raise ValueError("一批最多 32 个同用户的索引或统计查询")
+        command={"action":"batch","items":items}
+        payload=prepare(self.app,self.channel,command)
+        result=await manage_data(self.client,self.sign,payload)
+        if result["engine"]!="batch" or not isinstance(result.get("items"),list) or len(result["items"])!=len(items):
+            raise ValueError("请核对批读回执")
+        return result["items"]
+
+    async def _author(self, resource, action, reviewed, *, target, root=None, base_file=None,
+                      base=None, base_digest=None):
+        import asyncio
+        from pathlib import Path
+        from zipfile import ZipFile
+        from urllib.parse import urlsplit
+        from contextlib import suppress
+        if not self.installation:
+            raise ValueError("请配置已核验的 SkillPlus 目录")
+        dist=Path(self.installation).resolve(strict=True)
+        archive=dist/'skillplus.zip'
+        if sha256(archive.read_bytes()).hexdigest()!=self.archive_sha256:
+            raise ValueError("请核对客户端发行摘要")
+        module=dist/'skillplus'/'scripts'
+        with ZipFile(archive) as z:
+            for name in ['skillplus.ts','account.ts','share.ts','assist.ts','privacy.ts','host_v1.py']:
+                file=module/name
+                if file.is_symlink() or file.read_bytes()!=z.read('skillplus/scripts/'+name):
+                    raise ValueError("请核对已安装的客户端")
+        if not isinstance(target,str) or not target or target.startswith('-'):
+            raise ValueError("请指定已确认的文件或版本")
+        if action=='preview' and resource=='dataset':
+            if not base_file:raise ValueError("请提供原库文件")
+            args=['data-preview',target,'--base-file',str(base_file)]
+        elif action=='pack':
+            if not root: raise ValueError("请指定本机输出目录")
+            args=['pack',target,'--root',str(root)]
+            if base_file:args.extend(['--base-file',str(base_file)])
+        else:
+            choices={'create':'save','new_version':'save','reuse':'reuse','submit':'submit','withdraw':'withdraw'}
+            if resource=='dataset':choices.update(append='append',cancel='cancel')
+            if action not in choices: raise ValueError("请明确选择创建新版本或追加记录")
+            url=urlsplit(self.origin or '')
+            if url.scheme!='https' or not url.hostname or url.username or url.password or url.query or url.fragment or url.path not in ('','/'):
+                raise ValueError("请指定可信 HTTPS 服务")
+            cmd=('data-' if resource=='dataset' else '')+choices[action]
+            args=[cmd,target,'--origin',self.origin]
+            if self.profile:args.extend(['--profile',self.profile])
+            if action in ('create','new_version','append','cancel','submit'):
+                if not reviewed:raise ValueError("请确认内容摘要")
+                args.extend(['--reviewed',reviewed])
+            if action in ('append','cancel'):
+                if not (base and base_digest):raise ValueError("请核对原库回执和摘要")
+                args.extend(['--base',base,'--base-digest',base_digest])
+            if resource=='skill' and action=='submit':
+                if not (self.channel and self.app):raise ValueError("请选择提交渠道和应用")
+                args.extend(['--channel',self.channel,'--app',self.app])
+        process=await asyncio.create_subprocess_exec('node',str(module/'skillplus.ts'),*args,
+            stdin=asyncio.subprocess.DEVNULL,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,
+            limit=33554432)
+        try:
+            out,_=await asyncio.wait_for(process.communicate(),90)
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):process.terminate()
+                await process.wait()
+        if process.returncode:
+            raise ValueError("请核对登录授权、原版本和内容摘要，更新前先检查原操作回执")
+        return json.loads(out)

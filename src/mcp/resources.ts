@@ -13,6 +13,7 @@ type Tool = {name:string,description:string,inputSchema:object,run:Handler}
 
 function tool(name:string,description:string,required:string[],run:Handler,optional:string[]=[]):Tool {
   const properties = Object.fromEntries([...required,...optional].map(field=>[field,
+    field==='command' ? {type:'object',required:['action'],properties:{action:{enum:['query','inspect']}}} :
     field==='limit' ? {type:'integer',minimum:1,maximum:50} :
     field==='format' ? {type:'string',enum:['choice-v1','short-answer-v1','written-v1','multi-blank-v1']} :
     field==='action' ? {type:'string',enum:['read']} : {type:'string'}]))
@@ -27,7 +28,8 @@ function allowed(req:Request) {
 }
 
 export function mountMcp(app:Router,handlers:Record<string,Handler>,guide?:string,accountGuide?:string,
-  deadline?:(request:Request)=>number,expiredGuide?:string) {
+  deadline?:(request:Request)=>number,expiredGuide?:string,canManage?:(request:Request)=>boolean) {
+  const data=tool('data.query','只读查询已授权的数据与文档',[...version,'operation','capability','input_ref','command'],handlers.manage)
   const loginGuide=guide??signIn
   const tools = [
     tool('catalog.search','搜索公开技能',scope,handlers.catalog,['limit','cursor']),
@@ -78,14 +80,14 @@ export function mountMcp(app:Router,handlers:Record<string,Handler>,guide?:strin
           try {verified=Number.isSafeInteger(deadline(req))}
           catch {verified=false}
         }
-        const visible=verified?tools:guestId(header)?[...basic,...trials]:basic
+        const visible=verified?(canManage?.(req)?[...tools,data]:tools):guestId(header)?[...basic,...trials]:basic
         return respond({tools:visible.map(({name,description,inputSchema})=>({name,description,inputSchema}))})
       }
       case 'tools/call': break
       default: return error(-32601,'请使用已声明的方法')
     }
     const trial=trials.find(t=>t.name===msg.params?.name)
-    const selected = trial??tools.find(t=>t.name===msg.params?.name)
+    const selected = trial??(msg.params?.name===data.name&&canManage?.(req)?data:tools.find(t=>t.name===msg.params?.name))
     if(trial ? !guestId(header) : guest && selected && !basic.includes(selected))
       return respond({isError:true,content:[{type:'text',text:loginGuide}]})
     const args = msg.params?.arguments

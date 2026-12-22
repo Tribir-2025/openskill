@@ -55,3 +55,5 @@ MCP 可用 `catalog.search`、`version.resolve`、`package.fetch`。带同一渠
 5. 若发现同名冲突、内容变化或遗留的 `.skillplus-名称.lock`，停止该项写入并核对原件。`previous` 是旧目录，`next` 是待启用副本。保留未确认的文件。
 
 发现、下载和使用技能均免费。数据库权限由 OpenSkill 服务端判定。仅在用户需要具体数据且宿主已提供受信授权时调用已配置的资源工具。不要要求用户在对话中粘贴服务密钥，不主动发起试用、购买或支付。
+
+数据操作先用 `data-intent 文件.json` 离线核对摘要。受信查询与写入详见 references/host.md。

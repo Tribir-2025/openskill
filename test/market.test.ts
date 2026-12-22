@@ -1,3 +1,4 @@
+import {channel} from '../src/integration.ts'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {database} from './database.ts'
@@ -38,7 +39,7 @@ test('市场只呈现正式网页学习渠道，下载复核版本，撤回后�
   const app=buildApp(pool,{issuers:{}})
   t.after(async()=>{await app.close();sqlite.close()})
   const api=service(pool)
-  const scope={channel:'public',purpose:'learn',app:'web'}
+  const scope={channel,purpose:'learn',app:'web'}
   const archive=sample('math')
   const manifest={skill_id:'math',version:'1',name:'分数练习',publisher:'teacher',category:'business',
     sources:[],dependencies:[],capabilities:[],datasets:[],package_digest:digest(archive)}
