@@ -20,3 +20,11 @@ query 传 question，可带 dataset 的 binding_id、scope、task_id 或 documen
 写操作首次签名前由宿主保存 operation。等待处理、断线重试均复用原号与原请求。create 的 reviewed 使用标题与内容摘要。update、rollback、grant、revoke 及制品变更使用完整命令摘要。题库增量上传使用文件原始字节摘要。任何收件人、用途、版本、代次或基线改动均须重新确认。
 
 用 DataManager.query_tool(command) 通过 MCP 调用只读工具，client 参数使用 Client 实例。JSON-RPC 响应须匹配本次请求号及操作，签名只放在传输层。批读使用数据接口，不能将播放凭据、作者操作、支付或审批送入 MCP。
+
+## 资源交付版本
+
+Python 宿主在 delivery 中显式传 resource_version=2，使用 /v2/resources/authorize、read 和 receipt。不限期的公开数据用 expires_at 为 null 表示，限时数据在首次有效交付确认前尚无截止时间。鉴权以每次服务响应为准。试卷仍用 v1。默认 v1 保留旧版回执的数字时间字段以兼容既有宿主，该字段不能用来判断仓库是否启用七天限制。禁止失败后自动切换版本。
+
+个人会话使用 DataManager.execute("share", resource="skill", target=版本编号, reviewed=清单摘要, visibility="private")。仅 private 支持额外传入 member，邀请范围覆盖整个仓库。public 使用已配置的渠道和应用提审。收到 pending 后需等待独立审核。
+
+分享时可传 dry_run=True 只预检。资源为 skill 且操作为 pack 时可传 examples_file、examples_digest 和 example_id 选用一条 SkillHub 示例，可选 example_locale，详见 share.md。

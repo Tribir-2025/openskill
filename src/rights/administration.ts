@@ -45,10 +45,10 @@ export async function linkInTransaction(db:Connection,owner:Owner,principal:stri
     })
 }
 
-async function dataset(db:Connection,input:Target,forGrant=false) {
+async function dataset(db:Connection,input:Target,forGrant=false,principal?:string) {
   requireThat([input.app,input.channel,input.purpose,input.skill_id,input.version,input.database_id].every(label),
     '请核对受审版本和渠道')
-  const {manifest}=await resolve(db,input)
+  const {manifest}=await resolve(db,input,principal)
   const data=manifest.datasets.find(row=>row.database_id===input.database_id)
   requireThat(data && data.actions.includes('read'),'请选择当前批准的数据库')
   const {rows}=await db.query(`SELECT 1 FROM hosted_dataset
@@ -71,7 +71,7 @@ async function saveGrant(db:Connection,principal:string,owner:Owner,input:Reques
   requireThat(app===owner.host && label(operation) && label(task_id) &&
     Array.isArray(scopes) && scopes.length>0 && scopes.every(label) && new Set(scopes).size===scopes.length &&
     Number.isSafeInteger(expires_at) && expires_at>clock(),'请核对授权应用、任务、章节和有效期')
-  const {data,manifest}=await dataset(db,input,true)
+  const {data,manifest}=await dataset(db,input,true,trial?undefined:principal)
   if(trial) requireThat(digest(manifest)===trial.manifest_digest &&
     manifest.datasets.filter(d=>d.database_id===database_id).length===1,'请核对批准开放的原始版本')
   const result=await once(db,trial ? principal : digest(['grant',owner.host,owner.subject]),operation,digest({owner,input,e}),async()=>{

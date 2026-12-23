@@ -129,7 +129,7 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
   const inspectTrial=trial(false),readTrial=trial(true)
   app.post('/v1/trials/inspect',inspectTrial)
   app.post('/v1/trials/read',readTrial)
-  const access = (read:boolean,receipt=false):Handler => async request => {
+  const access = (read:boolean,receipt=false,receiptVersion:1|2=1):Handler => async request => {
     const transport = request.transport??request
     const body={...request.body as ReadRequest & {delivery_id:string,receipt_digest:string}}
     const {delivery_id,receipt_digest,...original}=body
@@ -147,7 +147,7 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
     if (!read) return api.authorize(owner,input,expires_at)
     const mode=receipt ? {delivery_id,receipt_digest}
       : !verifiedDelivery ? 'ordinary' : request.transport ? 'replay' : 'prepare'
-    return api.read(owner,input,receiver(transport),expires_at,mode)
+    return api.read(owner,input,receiver(transport),expires_at,mode,receiptVersion)
   }
   const authorize = access(false), read = access(true)
   app.post('/v1/database-offers/:intent/status',async request=>{
@@ -181,6 +181,9 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
   app.post('/v1/resources/read',read)
   // 只接收签名授权的服务回执，不注册为 MCP 工具。
   app.post('/v1/resources/receipt',access(true,true))
+  app.post('/v2/resources/authorize',authorize)
+  app.post('/v2/resources/read',access(true,false,2))
+  app.post('/v2/resources/receipt',access(true,true,2))
   const submit:Handler = async request => {
     const input = structuredClone(request.body as TaskInput)
     required(input,[...version,'operation','capability','input_ref'])

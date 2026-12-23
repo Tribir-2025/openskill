@@ -243,13 +243,15 @@ class Client:
         raise self._error(status)
 
     @asynccontextmanager
-    async def delivery(self, token, *, selecting=False):
+    async def delivery(self, token, *, selecting=False, resource_version=1):
+        if type(resource_version) is not int or resource_version not in (1,2):
+            raise ValueError("请核对数据交付版本")
         headers = {"Authorization": "Bearer " + token.get_secret_value(), "Accept-Encoding": "identity"}
         try:
             async with asyncio.timeout(10), httpx.AsyncClient(
                 base_url=self._origin, trust_env=False, transport=self._transport, follow_redirects=False,
             ) as http:
-                yield _Delivery(http, headers, self._receive, selecting)
+                yield _Delivery(http, headers, self._receive, selecting, resource_version)
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             if code in (401, 403, 404, 410):
@@ -267,7 +269,8 @@ class DeliveryDenied(Exception):
 
 
 class _Delivery:
-    def __init__(self, http, headers, receive, selecting):
+    def __init__(self, http, headers, receive, selecting, version=1):
+        self._version = version
         self._http = http
         self._headers = headers
         self._receive = receive
@@ -282,12 +285,12 @@ class _Delivery:
     async def fetch(self, operation, payload):
         path = {"papers": "interview-papers", "read": "read", "authorize": "authorize"}[operation]
         self._http.cookies.clear()
-        async with self._http.stream("POST", f"/v1/resources/{path}", headers=self._headers, json=payload) as response:
+        async with self._http.stream("POST", f"/v{1 if operation == 'papers' else self._version}/resources/{path}", headers=self._headers, json=payload) as response:
             return await self._receive(response, 64 * 1024 if operation == "authorize" else None, guide=self._selecting)
 
     async def confirm(self, payload, delivery_id, digest):
         self._http.cookies.clear()
-        async with self._http.stream("POST", "/v1/resources/receipt", headers=self._headers, json={
+        async with self._http.stream("POST", f"/v{self._version}/resources/receipt", headers=self._headers, json={
             **payload, "delivery_id": delivery_id, "receipt_digest": digest,
         }) as response:
             return json.loads(await self._receive(response, 4096, guide=False))
@@ -503,7 +506,8 @@ class DataManager:
         return result["items"]
 
     async def _author(self, resource, action, reviewed, *, target, root=None, base_file=None,
-                      base=None, base_digest=None):
+                      base=None, base_digest=None, visibility=None, member=None, dry_run=False,
+                      examples_file=None, examples_digest=None, example_id=None, example_locale=None):
         import asyncio
         from pathlib import Path
         from zipfile import ZipFile
@@ -523,6 +527,13 @@ class DataManager:
                     raise ValueError("请核对已安装的客户端")
         if not isinstance(target,str) or not target or target.startswith('-'):
             raise ValueError("请指定已确认的文件或版本")
+        if type(dry_run) is not bool or (dry_run and action!='share'):
+            raise ValueError("仅分享支持预检")
+        selecting=any(v is not None for v in (examples_file,examples_digest,example_id,example_locale))
+        if selecting and (action!='pack' or resource!='skill' or not (examples_file and examples_digest and example_id)):
+            raise ValueError("请在打包时提供示例文件、摘要和编号")
+        if action!='share' and (visibility is not None or member is not None):
+            raise ValueError("请仅在分享时指定可见性或成员")
         if action=='preview' and resource=='dataset':
             if not base_file:raise ValueError("请提供原库文件")
             args=['data-preview',target,'--base-file',str(base_file)]
@@ -530,8 +541,12 @@ class DataManager:
             if not root: raise ValueError("请指定本机输出目录")
             args=['pack',target,'--root',str(root)]
             if base_file:args.extend(['--base-file',str(base_file)])
+            if selecting:
+                args.extend(['--examples-file',str(examples_file),'--examples-digest',examples_digest,'--example-id',example_id])
+                if example_locale is not None:args.extend(['--example-locale',example_locale])
         else:
             choices={'create':'save','new_version':'save','reuse':'reuse','submit':'submit','withdraw':'withdraw'}
+            if resource=='skill':choices.update(repository='repo-get',configure='repo-set',shared_version='shared-reuse',share='share')
             if resource=='dataset':choices.update(append='append',cancel='cancel')
             if action not in choices: raise ValueError("请明确选择创建新版本或追加记录")
             url=urlsplit(self.origin or '')
@@ -540,13 +555,25 @@ class DataManager:
             cmd=('data-' if resource=='dataset' else '')+choices[action]
             args=[cmd,target,'--origin',self.origin]
             if self.profile:args.extend(['--profile',self.profile])
+            if action=='share':
+                if visibility not in ('public','private') or not reviewed:
+                    raise ValueError("请指定分享范围和清单摘要")
+                args.extend(['--'+visibility,'--reviewed',reviewed])
+                if dry_run:args.append('--dry-run')
+                if member is not None:
+                    if visibility!='private' or not isinstance(member,str) or not re.fullmatch('[a-f0-9]{64}',member):
+                        raise ValueError("请核对私有仓库成员")
+                    args.extend(['--member',member])
+            if action=='configure':
+                if not base_file or not reviewed:raise ValueError("请提供已核对的仓库设置文件和摘要")
+                args.extend(['--base-file',str(base_file),'--reviewed',reviewed])
             if action in ('create','new_version','append','cancel','submit'):
                 if not reviewed:raise ValueError("请确认内容摘要")
                 args.extend(['--reviewed',reviewed])
             if action in ('append','cancel'):
                 if not (base and base_digest):raise ValueError("请核对原库回执和摘要")
                 args.extend(['--base',base,'--base-digest',base_digest])
-            if resource=='skill' and action=='submit':
+            if resource=='skill' and (action=='submit' or (action=='share' and visibility=='public')):
                 if not (self.channel and self.app):raise ValueError("请选择提交渠道和应用")
                 args.extend(['--channel',self.channel,'--app',self.app])
         process=await asyncio.create_subprocess_exec('node',str(module/'skillplus.ts'),*args,

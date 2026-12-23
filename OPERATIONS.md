@@ -91,3 +91,7 @@ node test/postgres.integration.ts --clamd /run/clamav/clamd.ctl
 - 仅在独立隔离库启用测试文档与演示。以专用运行角色 openskill_runtime 执行授权前先核对模式、角色、迁移和备份。由建表角色执行 src/upgrade-synthetic-documents.sql 和 src/upgrade-management.sql。sandboxArtifacts.folder 须是独立本机绝对路径，目录仅所属用户可访问。identities 登记核准的测试身份摘要。approved 逐项锁定 author、doc、sha。无明确核准禁止暂存、切换和读取。新增内容须先核对许可，归档与文件逐项查毒。只有 scene-v1 的受限声明帧可交付播放，固定无外部依赖、无联网。源码作为单独的不可执行文本保管。关闭入口或从登记中移除摘要即可停止交付。服务本身不运行上传代码。
 - 文档和演示换版均使旧授权失效。回退要指定原件摘要、当前代次与新的操作号。不可复用旧票据。变更后使用同一版本的数据库、私有对象、知识库和配置联合备份恢复。不允许用旧缓存代替授权。接口可按应用回退至原有受信任务和分章读取版本，不能把兼容接口用作授权失败回退。
 - 本地候选构建不得作为正式发行。正式发布前复核来源和依赖，运行双端契约、真实 PostgreSQL 与扫描、归档与逐项解包检查，在上游最新主线使用原有发布流程。
+
+## 仓库权限升级
+
+由库所有者在目标架构内执行 src/upgrade-repositories.sql，再应用 src/runtime-grants.sql 和独立任务角色的 src/task-worker-grants.sql，最后重启服务。新库的 src/schema.sql 已包含仓库表。迁移只从唯一、经独立审批且摘要相符的发布记录恢复公开归属，不覆盖已设置的可见性。上线前核对所有已发布技能的归属，若缺失或冲突须暂停并由管理者核实。默认不创建任何七天策略或计时记录。

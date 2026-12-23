@@ -30,7 +30,7 @@ const start = 1_700_000_000_000
 const week = 604_800_000
 
 // 将注册的路由挂到回环地址，实际发送 JSON 请求，认证上下文仅取自测试服务端。
-async function setup(t:TestContext,resource?:Parameters<typeof routes>[2]['resource'],source=dataset) {
+async function setup(t:TestContext,resource?:Parameters<typeof routes>[2]['resource'],source=dataset,lifetime=week*2) {
   const {pool,sqlite} = database()
   let now = start
   const api = service(pool,()=>now)
@@ -86,7 +86,7 @@ async function setup(t:TestContext,resource?:Parameters<typeof routes>[2]['resou
   }
   async function bind(database_id='bank') {
     sqlite.prepare("INSERT INTO dataset_grant VALUES (?,'person','web','math','1',?,'v1',3,'learn','task','read',?,NULL,1,'u',1,'public')")
-      .run(database_id,database_id,start+week*2)
+      .run(database_id,database_id,start+lifetime)
     const data = {...source,database_id}
     await api.hostDataset(reviewed(data),data)
     await api.allowScope(database_id,3,digest(data),'fractions')
@@ -936,4 +936,70 @@ test('完整交付按唯一回执记录覆盖量，未确认和重放均不增�
  assert.equal(stored.uid_hash,digest(['teacher','bank','a']))
  assert.ok(Number(stored.bytes)>0)
  assert.doesNotMatch(JSON.stringify(stored),/比较|分数|correct_ids|fractions/)
+})
+
+test('公开库默认无期限，独立启用七天授权，仅确认交付启动，授权撤销及恢复公开实时生效',async t=>{
+  const {bind,read,sqlite,set,api}=await setup(t,undefined,dataset,week*4)
+  const a=await bind(),b=await bind('other')
+  const fetchPage=(base:typeof a,operation:string)=>read({...base,operation,limit:1})
+  assert.equal((await fetchPage(a,'free')).status,'available')
+  set(start+week+1)
+  assert.equal((await fetchPage(a,'still-free')).status,'available')
+  set(start+week+5)
+  sqlite.exec("INSERT INTO repository_gate VALUES ('math','bank','after_7_days')")
+  assert.equal((await api.authorize(owner,a)).status,'available')
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM repository_window').get()?.n,0)
+  assert.equal((await fetchPage(a,'start')).status,'available')
+  const end=start+week*2+5
+  set(end-1)
+  assert.equal((await fetchPage(a,'before')).status,'available')
+  set(end)
+  assert.equal((await fetchPage(a,'end')).status,'denied')
+  assert.equal((await fetchPage(b,'other')).status,'available')
+  sqlite.exec("INSERT INTO repository_reader VALUES ('math','bank','person',1)")
+  assert.equal((await fetchPage(a,'granted')).status,'available')
+  sqlite.exec('UPDATE repository_reader SET active=0')
+  assert.equal((await fetchPage(a,'granted')).status,'denied')
+  sqlite.exec("UPDATE repository_gate SET mode='open'")
+  assert.equal((await fetchPage(a,'reopened')).status,'available')
+  sqlite.exec("UPDATE repository_profile SET visibility='private'")
+  assert.equal((await fetchPage(a,'hidden')).status,'denied')
+})
+
+test('受信 v2 预检、取回与回执区分永久开放和按库授权，兼容历史 v1 收件端',async t=>{
+  const {bind,send,set,sqlite}=await setup(t,async()=>({owner,expires_at:start+week*4,verifiedDelivery:true}),structured,week*4)
+  const base=await bind()
+  const q={...base,operation:'a',limit:1}
+  const call=async(action:string,data:object)=>(await send('/v2/resources/'+action,data)).body
+  const deliver=async(input:object)=>{
+    const r=await call('read',input)
+    assert.equal(r.status,'receipt_required')
+    const ack=await call('receipt',{...input,...receipt(r)})
+    assert.equal(ack.status,'confirmed')
+    return ack
+  }
+  assert.equal((await deliver(q)).expires_at,null)
+  assert.equal((await call('read',q)).expires_at,null)
+  set(start+week+1)
+  assert.equal((await call('authorize',base)).expires_at,null)
+  assert.equal((await deliver({...q,operation:'still-open'})).expires_at,null)
+  sqlite.exec("INSERT INTO repository_gate VALUES ('math','bank','after_7_days')")
+  assert.equal((await call('authorize',base)).expires_at,null)
+  assert.equal((await deliver({...q,operation:'timed'})).expires_at,start+2*week+1)
+  set(start+2*week+1)
+  assert.equal((await call('authorize',base)).status,'denied')
+  assert.equal((await call('read',q)).status,'denied')
+})
+test('私库不对外检索，当前团队可发现本人已授权章节并新建绑定，移除成员后原绑定失效',async t=>{
+  const {api,sqlite,bind,read}=await setup(t)
+  sqlite.exec("UPDATE repository_profile SET visibility='private';INSERT INTO repository_member VALUES('teacher','math','person',1)")
+  assert.deepEqual(await api.search(scope),[])
+  await assert.rejects(api.fetch(version))
+  const bound=await bind()
+  const discover=()=>api.grants(owner,{task_id:'task',channel:'public',purpose:'learn'})
+  assert.equal((await discover()).items.length,1)
+  assert.equal((await read({...bound,operation:'shared'})).status,'available')
+  sqlite.exec("UPDATE repository_member SET active=0")
+  assert.equal((await discover()).items.length,0)
+  assert.equal((await read({...bound,operation:'shared'})).status,'denied')
 })

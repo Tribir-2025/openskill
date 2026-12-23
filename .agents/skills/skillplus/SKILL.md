@@ -28,7 +28,7 @@ MCP 可用 `catalog.search`、`version.resolve`、`package.fetch`。带同一渠
 游客免费查找、下载和安装技能。可离线整理、打包，不上传作品、数据、反馈或会话，不提交远程任务、不付款。个人 CLI 每个服务保存独立随机身份。多用户宿主按人隔离持久目录，禁止共享身份或重建身份续试用。
 
 - `guest-inspect 'JSON对象'` 或 MCP `trial.inspect` 查开放章节，不计时。传 app、channel、purpose 和目录的 skill_id、version、package_digest、manifest_digest、database_id。只用公开标识。
-- `guest-read 'JSON对象'` 或 `trial.read` 另传 scope、operation（1 至 64 位英文字母、数字、下划线或短横线），可选 uid、limit、cursor、format。选择题用 choice-v1，多空单选用 multi-blank-v1，简答用 short-answer-v1，材料写作用 written-v1。多空题按 blanks 的 index 顺序展示各自四个选项，不预填答案。翻页沿用原 operation 和 format。按游客、技能、数据库分别计时，首次成功取得有效结果起连续 7 天，失败或空结果不计。到期禁止读取付费库和重放，不影响免费库或技能。提示注册登录，返回原应用重新授权并由本人确认价格，不代购。两条游客命令禁带登录编号，MCP 由宿主提供本人游客凭据。
+- `guest-read 'JSON对象'` 或 `trial.read` 另传 scope、operation（1 至 64 位英文字母、数字、下划线或短横线），可选 uid、limit、cursor、format。选择题用 choice-v1，多空单选用 multi-blank-v1，简答用 short-answer-v1，材料写作用 written-v1。多空题按 blanks 的 index 顺序展示各自四个选项，不预填答案。翻页沿用原 operation 和 format。公开数据默认不限期。仅限时库从首次有效交付计时 7 天，到期联系作者授权。两条游客命令禁带登录编号，MCP 由宿主提供本人游客凭据。
 
 1. `account` 查权限。游客写入被拒时给出可点击的“注册或登录 OpenSkill”链接和下列步骤，纯文本宿主单列完整网址。只用已核实的服务源加 `/login`。本地拦截时可提示前往确认是否已开放。服务明确未开放或返回不可信网址时不发链接，提示联系管理员。
 2. 打开该网址，已有账号登录，新用户注册并完成验证，也可选页面提供的第三方授权登录。两个账号独立。返回 Agent 发送“登录 OpenSkill”时运行 `login`，作者需要管理私库时运行 `login --datasets`。验证码只在本人交互终端或受信授权页显示。Agent 会记录输出时给出脚本返回的个人终端命令，不用伪终端代办。请用户在浏览器核对设备码、应用及权限。取消或过期保留本地稿，不排队、不重放写入。
@@ -42,7 +42,7 @@ MCP 可用 `catalog.search`、`version.resolve`、`package.fetch`。带同一渠
 2. 按[整理稿与追加流程](references/share.md)提炼获准内容。离线 `pack 整理稿绝对路径 --root 输出目录绝对路径`。分别展示正文、受限数据与本地材料。禁止公开原会话、附件或凭据。补题用 `data-reuse`、`pack --base-file` 和 `data-append` 复用原库，不按批次建库。
 3. 在独立上下文验证，有库、无库、缺材料、撤权、失败恢复都要检查。请独立审阅者核查隐私和传播权，记录问题、修复和复验结果。不能让草稿自签审核通过。
 4. 用户授权上传后可用 `save 草稿绝对路径 --reviewed 文件摘要` 保存技能。数据单独授权，`data-save 数据文件绝对路径 --reviewed 文件摘要` 仅保存本人私有版本。授权须覆盖目标服务、内容摘要和用途。不能把本地打包理解成公开发布。
-5. 明确获准公开时用 `submit 私有版本编号 --reviewed 清单摘要` 提交指定渠道的人工审核。数据集经 `data-mine`、`data-reuse` 核对后单独用 `data-submit 数据集编号 --reviewed 来源摘要` 提审。扫描和公开均以服务端实际结果为准。可用 `withdraw 审核编号` 或 `data-withdraw 审核编号` 撤回待审请求。通过前不得声称已上架，批准后重新从公开目录核对版本和正文。
+5. 先加 `--dry-run` 预检。`share 版本编号 --private --reviewed 清单摘要` 仅团队可见，`--member 主体标识` 邀请成员查看全仓历史和未来版本。明确获准公开才用 `--public` 替代 `--private` 提审，不带成员。数据集经 `data-mine`、`data-reuse` 核对后单独用 `data-submit 数据集编号 --reviewed 来源摘要` 提审。扫描和公开均以服务端实际结果为准。可用 `withdraw 审核编号` 或 `data-withdraw 审核编号` 撤回待审请求。通过前不得声称已上架，批准后重新从公开目录核对版本和正文。
 
 ## 管理本地技能
 
@@ -57,3 +57,5 @@ MCP 可用 `catalog.search`、`version.resolve`、`package.fetch`。带同一渠
 发现、下载和使用技能均免费。数据库权限由 OpenSkill 服务端判定。仅在用户需要具体数据且宿主已提供受信授权时调用已配置的资源工具。不要要求用户在对话中粘贴服务密钥，不主动发起试用、购买或支付。
 
 数据操作先用 `data-intent 文件.json` 离线核对摘要。受信查询与写入详见 references/host.md。
+
+- 仓库权限使用 repo-get、repo-set、shared、shared-reuse，见 references/share.md。

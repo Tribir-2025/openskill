@@ -1,3 +1,4 @@
+import {repositoryWindow} from '../rights/repository.ts'
 import { randomUUID } from 'node:crypto'
 import { digest, requireThat, transaction, type Pool, type Connection } from '../db.ts'
 import type { Owner } from '../accounts/identity.ts'
@@ -29,12 +30,20 @@ export async function access(db:Connection,key:Key,clock:()=>number) {
 }
 
 export async function trialAccess(db:Connection,{principal,binding}:Awaited<ReturnType<typeof authorized>>,
-  clock:()=>number,guest=false) {
+  clock:()=>number,guest=false,onExpired?:()=>never) {
   const {skill_id,database_id} = binding
   const scope = digest([principal,skill_id,database_id])
   await db.query(`INSERT INTO database_trial(scope_id,principal_id,skill_id,database_id)
     VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[scope,principal,skill_id,database_id])
   const trial = await lock(db,scope)
+  const window=await repositoryWindow(db,principal,skill_id,database_id)
+  if(window?.expires!=null){
+    if(clock()>=window.expires){
+      if(onExpired)onExpired()
+      requireThat(false,'七天已满，请联系作者授权数据访问')
+    }
+    binding={...binding,expires_at:Math.min(binding.expires_at,window.expires)}
+  }
   const {rows:[plan]} = await db.query(`SELECT skill_id,database_id,publisher,revision,amount,currency,units,duration_ms,author_amount
     FROM pricing WHERE skill_id=$1 AND database_id=$2 FOR SHARE`,[skill_id,database_id])
   const checkedAt = clock()
@@ -53,7 +62,7 @@ export async function trialAccess(db:Connection,{principal,binding}:Awaited<Retu
   requireThat(now < binding.expires_at, '请重新确认本次任务的授权')
   const paid = chargeable && now >= expires_at
   const right = rights.find(row => Number(row.expires_at)>now || Number(row.remaining)>0)
-  return {scope,binding,plan,right,paid,now,started_at,expires_at,status:paid && !right ? 'purchase_required':'available'}
+  return {scope,binding,plan,right,paid,now,started_at,expires_at,window,status:paid && !right ? 'purchase_required':'available'}
 }
 
 async function reserve(db:Connection,key:Key,q:Query,fragment:Fragment|null,clock:()=>number):Promise<Decision> {

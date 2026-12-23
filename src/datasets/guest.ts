@@ -1,5 +1,6 @@
 import {digest,RequestError,requireThat,transaction,type Pool} from '../db.ts'
 import {guestBinding,targetFields,type TrialTarget} from '../rights/guest.ts'
+import {repositoryWindow} from '../rights/repository.ts'
 import {trialAccess} from './trial.ts'
 import {deliver,type Receiver,type ReadRequest} from './access.ts'
 import {label} from './hosting.ts'
@@ -7,12 +8,16 @@ import {label} from './hosting.ts'
 export type GuestRead=TrialTarget & Omit<ReadRequest,'binding_id'|'action'>
 export class GuestExpired extends RequestError {
   readonly code='guest_trial_expired'
-  constructor(){super('该付费数据库的 7 天免费试用已结束。游客不能付费，请注册或登录 OpenSkill。',403)}
+  constructor(){super('本库的 7 天访问期已结束，请登录后核对授权。',403)}
 }
 
 function validate(input:TrialTarget,extra:string[]=[]) {
   const keys=[...targetFields,...extra]
   requireThat(Object.keys(input).every(k=>keys.includes(k)),'请仅提供公开版本和查询参数',400)
+}
+
+function earlier(a:number|null,b:number|null){
+  return a===null?b:b===null?a:Math.min(a,b)
 }
 
 function checkTime(until:number|null,clock:()=>number) {
@@ -33,8 +38,9 @@ export function inspectTrial(pool:Pool,id:string,request:TrialTarget,clock:()=>n
     const {rows:[price]}=await db.query('SELECT amount,publisher FROM pricing WHERE skill_id=$1 AND database_id=$2 FOR SHARE',
       [skill_id,database_id])
     requireThat(!price || price.publisher===publisher,'请核对数据库定价来源')
-    const free=!price || Number(price.amount)===0
-    const expires_at=free || trial?.expires_at==null ? null:Number(trial.expires_at)
+    const rule=await repositoryWindow(db,principal,skill_id,database_id)
+    const free=(!price || Number(price.amount)===0) && !rule
+    const expires_at=earlier(rule?.expires??null,Number(price?.amount)>0 && trial?.expires_at!=null?Number(trial.expires_at):null)
     requireThat(checkTime(expires_at,clock)<binding.expires_at,'请重新选择开放的章节')
     return {status:'available',database_id,scopes,free,expires_at}
   })
@@ -50,9 +56,9 @@ export function guestRead(pool:Pool,id:string,request:GuestRead,receive:Receiver
   return transaction(pool,async db=>{
     const {principal,binding,scopes,publisher}=await guestBinding(db,id,input,clock,scope)
     requireThat(scopes.includes(scope),'请选择已向游客开放的章节')
-    const state=await trialAccess(db,{principal,binding},clock,true)
+    const state=await trialAccess(db,{principal,binding},clock,true,()=>{throw new GuestExpired()})
     requireThat(!state.plan || state.plan.publisher===publisher,'请核对数据库定价来源')
-    const until=Number(state.plan?.amount)>0 ? state.expires_at:null
+    const until=earlier(state.window?.expires??null,Number(state.plan?.amount)>0 ? state.expires_at:null)
     const now=()=>{
       const at=checkTime(until,clock)
       requireThat(at<binding.expires_at,'请重新选择开放的章节')
@@ -66,7 +72,10 @@ export function guestRead(pool:Pool,id:string,request:GuestRead,receive:Receiver
       operation:digest(['guest-operation:v1',operation]),uid,cursor,limit,format},
       receive,now,'ordinary')
     now()
-    if(result.status==='available' && !(Number(state.plan?.amount)>0))return {...result,expires_at:null}
+    if(result.status==='available'){
+      const limited=state.window || Number(state.plan?.amount)>0
+      return {...result,expires_at:limited?earlier(until,result.expires_at??null):null}
+    }
     return result
   })
 }

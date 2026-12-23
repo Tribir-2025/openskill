@@ -1,3 +1,4 @@
+import {requireMember} from '../rights/repository.ts'
 import {containsSecret} from './checks.ts'
 import {validatePublic} from './validation.ts'
 import { digest, requireThat, type Connection } from '../db.ts'
@@ -33,12 +34,13 @@ export function publicVersion(row:Record<string,unknown>) {
   }
 }
 
-export async function resolve(db:Connection, selection:Selection) {
+export async function resolve(db:Connection, selection:Selection,principal?:string) {
+  if(principal!==undefined)await requireMember(db,selection.skill_id,principal)
   const {channel,app,purpose,skill_id,version,package_digest} = selection
   const {rows:[row]} = await db.query(`SELECT v.* FROM publication p JOIN skill_version v
     ON p.skill_id=v.skill_id AND p.version=v.version AND p.approved_digest=v.manifest_digest
-    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND p.skill_id=$4 AND p.version=$5 FOR SHARE`,
-    [channel,app,purpose,skill_id,version])
+    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND p.skill_id=$4 AND p.version=$5 AND ($6=1 OR NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private')) FOR SHARE`,
+    [channel,app,purpose,skill_id,version,principal===undefined?0:1])
   const manifest = verify(row)
   validatePublic(String(row.archive),manifest)
   requireThat(package_digest === manifest.package_digest,'下载摘要已变化，请刷新目录',409)
@@ -103,7 +105,7 @@ export async function catalogPage(db:Connection, scope:CatalogQuery, skill?:stri
   params.push(count+1)
   const {rows} = await db.query(`SELECT p.position,v.* FROM publication p JOIN skill_version v
     ON p.skill_id=v.skill_id AND p.version=v.version AND p.approved_digest=v.manifest_digest
-    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND v.isolated=0
+    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND v.isolated=0 AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private')
     ${filter} ORDER BY p.position,p.skill_id LIMIT $${params.length}`,params)
   const last=rows[count-1]
   const next_cursor=rows.length<=count ? null :

@@ -144,3 +144,65 @@ async def retry_check():
         assert (await api.execute(**options,operation=saved))["state"]=="processing"
     assert operations==[saved]*3
 asyncio.run(retry_check())
+
+async def check_resource_versions():
+    async def receive(*args, **kwargs):
+        return b"{}"
+    for version in (1, 2):
+        request = MagicMock()
+        delivery = host["_Delivery"](request, {}, receive, False, *([2] if version == 2 else []))
+        for operation in ("authorize", "read", "papers"):
+            await delivery.fetch(operation, {})
+        await delivery.confirm({}, "delivery", "digest")
+        assert [item.args[1] for item in request.stream.call_args_list] == [
+            f"/v{version}/resources/authorize", f"/v{version}/resources/read",
+            "/v1/resources/interview-papers", f"/v{version}/resources/receipt",
+        ]
+
+asyncio.run(check_resource_versions())
+
+async def check_share_commands():
+    from hashlib import sha256
+    from tempfile import TemporaryDirectory
+    from unittest.mock import AsyncMock, patch
+    from zipfile import ZipFile
+    with TemporaryDirectory() as folder:
+        base = Path(folder)
+        scripts = Path(__file__).resolve().parents[1] / ".agents/skills/skillplus/scripts"
+        archive = base / "skillplus.zip"
+        with ZipFile(archive, "w") as z:
+            for name in ["skillplus.ts", "account.ts", "share.ts", "assist.ts", "privacy.ts", "host_v1.py"]:
+                data = (scripts / name).read_bytes()
+                file = base / "skillplus/scripts" / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+                z.writestr("skillplus/scripts/" + name, data)
+        manager = host["DataManager"](installation=base, archive_sha256=sha256(archive.read_bytes()).hexdigest(),
+            origin="https://example.org", app="web", channel="public", profile="c"*32)
+        target = "a0000000-0000-4000-8000-000000000000"
+        proc = MagicMock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"{}", b""))
+        with patch("asyncio.create_subprocess_exec", return_value=proc) as launch:
+            for visibility in ["public", "private"]:
+                options = {"member":"a"*64} if visibility == "private" else {}
+                await manager.execute("share", resource="skill", reviewed="b"*64, target=target, visibility=visibility, **options)
+                args = launch.call_args.args[2:]
+                assert args[:2] == ("share", target)
+                assert ("--private" in args) == ("--member" in args) == (visibility == "private")
+                assert ("--public" in args) == ("--channel" in args) == (visibility == "public")
+            for params in [{}, {"visibility":"internal"}, {"visibility":"public","member":"a"*64}]:
+                try:
+                    await manager.execute("share", resource="skill", reviewed="b"*64, target=target, **params)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("必须明确选择允许的分享范围")
+            assert launch.call_count == 2
+            await manager.execute("share", resource="skill", reviewed="b"*64, target=target, visibility="public", dry_run=True)
+            assert "--dry-run" in launch.call_args.args
+            await manager.execute("pack", resource="skill", target=target, root=folder, examples_file="examples.json",
+                                  examples_digest="a"*64, example_id="basic", example_locale="zh-CN")
+            assert launch.call_args.args[-8:] == ("--examples-file","examples.json","--examples-digest","a"*64,
+                                                 "--example-id","basic","--example-locale","zh-CN")
+
+asyncio.run(check_share_commands())

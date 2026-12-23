@@ -106,7 +106,10 @@ export async function authorize(pool:Pool,owner:Owner,input:ScopeRequest,clock:(
     const state = await check(db,owner,input,now)
     if (state.status==='purchase_required') return purchaseRequired(db,state)
     const {status,binding,expires_at} = state
-    return {status,database_id:binding.database_id,expires_at}
+    const commercial=Number(state.plan?.amount)>0 && !state.paid?expires_at:null
+    const window=state.window?.expires??null
+    const until=window===null?commercial:commercial===null?window:Math.min(window,commercial)
+    return {status,database_id:binding.database_id,expires_at:state.window?until:Number(state.plan?.amount)>0?expires_at:null}
   }).catch(error=>{
     // 预检时可能刚刚解除关联，原应用需要引导本人重新登录。正式取数维持原拒绝协议。
     if(error instanceof AccountRequired)throw error
@@ -140,7 +143,7 @@ export async function interviewPapers(pool:Pool,owner:Owner,input:ScopeRequest,c
   }).catch(permissionError)
 }
 
-export async function read(pool:Pool,owner:Owner,input:ReadRequest,receive:Receiver,clock:()=>number,deadline?:number,deliveryMode?:Delivery) {
+export async function read(pool:Pool,owner:Owner,input:ReadRequest,receive:Receiver,clock:()=>number,deadline?:number,deliveryMode?:Delivery,receiptVersion:1|2=1) {
   const proof=typeof deliveryMode==='object' ? {...deliveryMode} : undefined
   // 内部适配器可能复用传参，等待连接前固定身份和查询，验权与取数共用这份快照。
   owner={...owner}
@@ -166,7 +169,10 @@ export async function read(pool:Pool,owner:Owner,input:ReadRequest,receive:Recei
   }
   return resourceTransaction(pool,clock,deadline,async (db,now)=>{
     const state = await check(db,owner,input,now)
-    const result=await deliver(db,state,input,receive,now,proof??deliveryMode)
+    const result=await deliver(db,state,input,receive,now,proof??deliveryMode,receiptVersion)
+    if(receiptVersion===2 && (result.status==='available'||result.status==='confirmed') && !state.window && !(Number(state.plan?.amount)>0)){
+      return {...result,expires_at:null}
+    }
     if(requested!==undefined && result.status==='planned' && 'total' in result) {
       const matched=Number(result.total)
       return {...result,applied:input.search,coverage:{requested,matched,shortfall:Math.max(0,requested-matched)}}
@@ -177,7 +183,7 @@ export async function read(pool:Pool,owner:Owner,input:ReadRequest,receive:Recei
 
 // 个人绑定和游客只读授权共用取数、分页、质量校验和有效交付确认。
 export async function deliver(db:Connection,state:Awaited<ReturnType<typeof access>>,input:ReadRequest,
-  receive:Receiver,now:()=>number,deliveryMode?:Delivery) {
+  receive:Receiver,now:()=>number,deliveryMode?:Delivery,receiptVersion:1|2=2) {
   const proof=typeof deliveryMode==='object' ? deliveryMode : undefined
   const {scope,uid,operation,cursor,limit=10,format} = input
   const {binding,paid,right} = state
@@ -189,6 +195,7 @@ export async function deliver(db:Connection,state:Awaited<ReturnType<typeof acce
     const load=()=>analyze(db,source_digest,scope,filter)
     const summary=filter.exclude?.length ? await load() :
       await queryMemo(['plan-v2',database_id,source_digest,binding.author,scope,filter],load)
+    requireThat(now()<binding.expires_at,'请重新核验本次数据授权')
     return {status:'planned',database_id,source_digest,scope,...summary}
   }
   const index = format==='choice-index-v1'
@@ -236,6 +243,7 @@ export async function deliver(db:Connection,state:Awaited<ReturnType<typeof acce
         [randomUUID(),queryKey,boundary])
       next_cursor=String(next.cursor_id)
     }
+    requireThat(now()<binding.expires_at,'请重新核验本次索引授权')
     return {status:'indexed',database_id,source_digest,scope,items,next_cursor}
   }
   const q = {operation,query_digest,page:String(position)}
@@ -318,7 +326,21 @@ export async function deliver(db:Connection,state:Awaited<ReturnType<typeof acce
     await db.query('INSERT INTO resource_usage_v1(delivery_id,actor_hash,database_hash,source_digest,uid_hash,bytes,obtained) VALUES '+
       tuples.join(',')+' ON CONFLICT DO NOTHING',values)
   }
-  const expires_at=Number(trial.expires_at)
+  let expires_at=Number(trial.expires_at)
+  if(state.window){
+    // 已在同一事务锁住主体、技能和原库。历史开放期的旧回执重放不启动新时钟。
+    if(delivery.obtained_at===null && state.window.expires===null){
+      await db.query('INSERT INTO repository_window VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+        [state.window.scope,at,at+168*3600000])
+    }
+    const commercial=Number(state.plan?.amount)>0 && !state.paid?Number(trial.expires_at):null
+    if(receiptVersion===2 && state.window.expires===null && delivery.obtained_at!==null && commercial===null){
+      return proof?{status:'confirmed',delivery_id,receipt_digest:proof.receipt_digest,expires_at:null}:
+        {status:'available',...frame,expires_at:null}
+    }
+    expires_at=state.window.expires??(delivery.obtained_at===null?at+168*3600000:binding.expires_at)
+    if(commercial!==null)expires_at=Math.min(expires_at,commercial)
+  }
   if (proof) return {status:'confirmed',delivery_id,receipt_digest:proof.receipt_digest,expires_at}
   return {status:'available',...frame,expires_at}
 }

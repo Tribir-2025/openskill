@@ -26,15 +26,15 @@ function summary(r:Row) {
   return {id:r.id,skill_id:r.skill_id,version:r.version,manifest_digest:r.manifest_digest,
     name:checked(r).name,scan:r.scan}
 }
-async function mine(db:Connection,actor:Actor,id:string,lock=false) {
-  const {rows:[r]}=await db.query('SELECT * FROM private_skill WHERE owner_id=$1 AND id=$2'+(lock?' FOR UPDATE':''),
+export async function mine(db:Connection,actor:Actor,id:string,lock:boolean|'share'=false) {
+  const {rows:[r]}=await db.query('SELECT * FROM private_skill WHERE owner_id=$1 AND id=$2'+(lock==='share'?' FOR SHARE':lock?' FOR UPDATE':''),
     [actor.id,id])
   requireThat(r,missing,404)
   return r
 }
 
 // 仅影响与隔离原件一致的私库版本，未发布的同名草稿仍按本人权限读取。
-async function isolated(db:Connection,m:Manifest) {
+export async function isolated(db:Connection,m:Manifest) {
   const {rows:[row]}=await db.query(`SELECT isolated FROM skill_version
     WHERE skill_id=$1 AND version=$2 AND manifest_digest=$3 FOR SHARE`,[m.skill_id,m.version,digest(m)])
   return row?.isolated===1
@@ -50,6 +50,16 @@ async function publishingRight(db:Connection,owner:string,m:Manifest,publish=fal
   const {rows:[entry]}=await db.query(`SELECT platform FROM verified_publisher
     WHERE publisher=$1 AND principal_id=$2 AND active=1 FOR SHARE`,[m.publisher,owner])
   requireThat(entry && (!publish || m.category==='business' || entry.platform===1),'请核对发布者登记和平台工具上架资格')
+}
+
+// 恢复公开和首次发布沿用同一套发布者、数据版本和隔离检查。
+export async function validateListing(db:Connection,owner:string,m:Manifest){
+  await publishingRight(db,owner,m,true)
+  for(const d of m.datasets){
+    const {rows}=await db.query(`SELECT author FROM hosted_dataset WHERE database_id=$1 AND data_version=$2
+      AND source_digest=$3 AND author=$4 AND isolated=0 FOR SHARE`,[d.database_id,d.data_version,d.source_digest,d.author])
+    requireThat(rows.length,'请先核对关联数据库的版本、作者和来源',409)
+  }
 }
 
 export async function savePrivateSkill(db:Connection,user:Actor,body:unknown,at:number) {
@@ -85,12 +95,12 @@ export async function savePrivateSkillRecord(db:Connection,user:Actor,body:unkno
   return {created:saved.id===id,skill:summary(saved)}
 }
 
-async function submit(db:Connection,user:Actor,id:string,input:unknown,clock:()=>number) {
+export async function submit(db:Connection,user:Actor,id:string,input:unknown,clock:()=>number,preview=false) {
   fields(input,['channel','app','purpose','manifest_digest'])
   const target=input as Scope
   const {channel,app,purpose}=target
   requireThat([channel,app,purpose].every(segment),invalid,400)
-  const r=await mine(db,user,id,true)
+  const r=await mine(db,user,id,preview?'share':true)
   const m=checked(r)
   requireThat(r.manifest_digest===input.manifest_digest,'版本已变化，请重新核对',409)
   requireThat(!await isolated(db,m),isolatedMessage,409)
@@ -100,6 +110,7 @@ async function submit(db:Connection,user:Actor,id:string,input:unknown,clock:()=
   const review=proof(r,target,key)
   const {rows:[open]}=await db.query(`SELECT id,review_digest FROM publication_review
     WHERE private_id=$1 AND channel=$2 AND app=$3 AND purpose=$4 AND state='pending'`,[id,channel,app,purpose])
+  if(preview)return {effect:open?'pending':'submit'}
   if(open)return open
   await db.query(`INSERT INTO publication_review(id,private_id,channel,app,purpose,review_digest,submitted_by,submitted_at,state)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending')`,[key,id,channel,app,purpose,review,user.client,clock()])
@@ -197,14 +208,9 @@ export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,cl
     const {id}=r.params
     const {review:a,manifest:m,owner_id}=await review(db,id)
     requireThat(owner_id!==u.id,'请由其他管理员审核')
-    if(decision==='approve')await publishingRight(db,owner_id,m,true)
+    if(decision==='approve')await validateListing(db,owner_id,m)
     requireThat(a.review_digest===review_digest,'审核内容已变，请重新核实',409)
     const state=decision==='approve'?'approved':'rejected'
-    if(state==='approved')for(const d of m.datasets) {
-      const {rows}=await db.query(`SELECT author FROM hosted_dataset WHERE database_id=$1 AND data_version=$2
-        AND source_digest=$3 AND author=$4 AND isolated=0 FOR SHARE`,[d.database_id,d.data_version,d.source_digest,d.author])
-      requireThat(rows.length,'请先核对关联数据库的版本、作者和来源',409)
-    }
     await db.query('UPDATE publication_review SET state=$1,reason=$2,reviewer=$3,decided_at=$4 WHERE id=$5',
       [state,reason,u.id,clock(),id])
     if(state==='approved')await release(db,id,rank)

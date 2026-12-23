@@ -103,3 +103,10 @@ ClamAV 与 Keycloak 为独立部署的外部服务，仓库只接协议，不打
 - 镜像索引 sha256:66f26e5349b41acb7c683c32c3bd066121b6b931008b66c2f92304f51d84b426。Linux amd64 清单 sha256:10d54c8d022b1fd852a4a3b7e23b5a4d5fddb002614c4e94fbc3280820141e1d。选取词典、配置、迁移、可执行程序与许可证。归档和解包文件共 552 项经校验及 ClamAV 检查未告警。没有运行原始镜像安装脚本或入口脚本。未选层、恶意逻辑、未知风险与运行时行为不在病毒扫描保证范围。
 - 程序及依赖 310 个公开版本条目中 27 个命中 OSV 记录，适用性尚未全部排除。禁止上线、分发或导入真实数据。容器无外网、无业务库、无主机控制挂载，非特权只读根目录。测试模型经定向代理，仅合成文档与测试问题。SQLite 向量检索使用内置 sqlite-vec 和本机词法向量，镜像缺少 FTS5，关键词索引关闭。旧版资料需重建索引。
 - [DB-GPT](https://github.com/eosphoros-ai/DB-GPT/tree/v0.8.3) 与 [WrenAI](https://github.com/Canner/WrenAI/tree/wren-v0.19.0) 仅登记候选版本和隔离状态，未安装运行时，未配置业务库连接。更换模型或增加独立向量引擎前须单独复核来源、依赖、许可与数据范围。
+
+## SkillHub 示例解析器（2026-12-23）
+
+- 来源为讯飞组织 [iflytek/skillhub](https://github.com/iflytek/skillhub) 的 [v0.2.32 解析器](https://github.com/iflytek/skillhub/blob/v0.2.32/cli/src/services/skill-examples.ts)。对照主线提交 f47722cc1e5cce70e3a1bade2773d6dac01a477c，GitHub 标记签名已验证。两者文件相同，Git 对象 d845d872fb3cb8015ccf791347f8e86c55bf8a46，SHA-256 为 19b9ae388bfa9602701a6c75b381b9af29dfb552563c181cf7bb24a1b929df76。Apache-2.0 原文和改动声明随 SkillPlus LICENSE 分发，原许可 SHA-256 为 3fe70565009e4b7b70e42b0b51a9b63c504658ed5c8a68b2475a02146f8ff9da。未见根目录 NOTICE。
+- 仓库创建于 2026-03-11，本次查询 5,608 星、787 派生，约 14%。12 月 11 日至 19 日有四次服务或客户端发布。关注时间样本接口拒绝匿名读取，无法排除短期突增。核对官方组织、发布标签、主线和文件变更历史，未按关注量放行。
+- 仅抽取纯解析及字段校验到 scripts/share.ts，不引入文件发现、安装钩子、服务、认证、网络或第三方包。保留内置哈希实现。查阅上游公告和公开漏洞记录，已知账号、删除及授权问题不在所选代码中。未审查整个发行包，未引入整包。原件、许可证及核对归档通过本地 ClamAV 扫描，未载入可选风险软件签名，不能排除未知威胁。
+- 分享预检和仓库状态检查参考上游 [发布命令](https://github.com/iflytek/skillhub/blob/f47722cc1e5cce70e3a1bade2773d6dac01a477c/cli/src/commands/publish.ts) 与 [范围变更服务](https://github.com/iflytek/skillhub/blob/f47722cc1e5cce70e3a1bade2773d6dac01a477c/server/skillhub-domain/src/main/java/com/iflytek/skillhub/domain/skill/service/SkillVisibilityService.java)，由已有授权及审核事务执行，保留两种可见性及显式选择。

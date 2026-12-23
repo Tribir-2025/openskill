@@ -752,7 +752,25 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
       }
     }
     assert.equal((await request('other','me/skills/'+id)).statusCode,404)
-    const entries=await repeat(()=>request('author','me/skills/'+id+'/submit',{...scope,manifest_digest:digest(manifest)}))
+    const sharing='me/skills/'+id+'/share'
+    const argsForShare={...scope,manifest_digest:digest(manifest),visibility:'public'}
+    const preview=await request('author',sharing+'-preview',argsForShare)
+    assert.equal(preview.json().effect,'submit')
+    assert.equal((await request('other',sharing+'-preview',argsForShare)).statusCode,404)
+    const repository='me/repositories/'+id
+    assert.equal((await request('author',repository)).json().revision,0)
+    const invite={visibility:'private',manifest_digest:digest(manifest),member:identity(config.issuer,'other')}
+    assert.equal((await request('author',sharing+'-preview',invite)).json().effect,'invite')
+    assert.equal((await request('author',repository)).json().members.length,0)
+    assert.equal((await request('author',sharing,invite)).json().member_count,1)
+    const [previews,entries]=await Promise.all([
+      repeat(()=>request('author',sharing+'-preview',argsForShare)),
+      repeat(()=>request('author',sharing,argsForShare))
+    ])
+    assert.deepEqual(previews.map(r=>r.statusCode),[200,200])
+    assert.ok(previews.every(r=>['submit','pending'].includes(r.json().effect)))
+    assert.equal((await request('author',sharing+'-preview',argsForShare)).json().effect,'pending')
+    assert.equal((await request('author','me/skills/'+id+'/submit',{...scope,manifest_digest:digest(manifest)})).json().id,entries[0].json().id)
     assert.deepEqual(entries.map(r=>r.statusCode),[200,200])
     const review=entries[0].json()
     assert.equal(entries[1].json().id,review.id)
@@ -761,6 +779,13 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
     const decisions=await repeat(()=>request('admin','admin/reviews/'+review.id+'/decision',
       {decision:'approve',reason:'合成凭证',review_digest:review.review_digest}))
     assert.deepEqual(decisions.map(r=>r.statusCode).sort(),[200,409])
+    assert.equal((await actual.search(scope,'fractions')).length,1)
+    const published=(await request('author',repository)).json()
+    const hidden=await request('author',repository,{revision:published.revision,visibility:'private'})
+    assert.equal(hidden.json().visibility,'private')
+    assert.equal((await actual.search(scope,'fractions')).length,0)
+    const restored=await request('author',repository,{revision:hidden.json().revision,visibility:'public'})
+    assert.equal(restored.json().visibility,'public')
     assert.equal((await actual.search(scope,'fractions')).length,1)
     const action={skill_id:manifest.skill_id,version:manifest.version,manifest_digest:digest(manifest),
       operator:reviewer,reason:'合成样本隔离'}

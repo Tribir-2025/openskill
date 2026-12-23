@@ -80,12 +80,12 @@ export function service(pool:Pool, clock = Date.now, timing:TaskTiming={leaseMs:
       confirmOffer(pool,owner,target,clock,deadline,merchant,principal),
     interviewPapers:(owner:Owner,input:ScopeRequest,deadline:number)=>interviewPapers(pool,owner,input,clock,deadline),
     authorize:(owner:Owner,input:ScopeRequest,deadline?:number) => authorize(pool,owner,input,clock,deadline),
-    read:(owner:Owner,input:ReadRequest,receive:Receiver,deadline?:number,mode?:Delivery) =>
+    read:(owner:Owner,input:ReadRequest,receive:Receiver,deadline?:number,mode?:Delivery,receiptVersion:1|2=1) =>
       {
         const snapshot=structuredClone({owner,input,mode})
         const search=snapshot.input.search
         const lane=search&&typeof search==='object'&&'need' in search?'model':'read'
-        const work=()=>read(pool,snapshot.owner,snapshot.input,receive,clock,deadline,snapshot.mode)
+        const work=()=>read(pool,snapshot.owner,snapshot.input,receive,clock,deadline,snapshot.mode,receiptVersion)
         return typeof mode==='object'?work():gate(pool).run([owner.host,owner.subject],lane,work)
       },
     catalog: (query:CatalogQuery) => transaction(pool,db => catalogPage(db,query)),

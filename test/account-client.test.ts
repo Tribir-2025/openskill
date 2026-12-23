@@ -35,7 +35,7 @@ function fixture() {
       ...(options.body?{payload:String(options.body)}:{})})
     return new Response(res.body,{status:res.statusCode})
   }
-  return {requests,send,close:async()=>{await app.close();sqlite.close()}}
+  return {pool,requests,send,close:async()=>{await app.close();sqlite.close()}}
 }
 test('本人普通会话缺少数据库授权时给出对应步骤，拒绝后不自动重试',async t=>{
   const {send,requests,close}=fixture()
@@ -168,6 +168,14 @@ test('已授权客户端可保存和多次取回私有版本，不把凭据发�
     package_digest:digest(archive),sources:[],dependencies:[],datasets:[],capabilities:[]}
   const {id}=await api.save({manifest,archive})
   assert.equal((await api.mine()).items[0].id,id)
+  assert.deepEqual(await api.repository(id),{skill_id:'math',visibility:'private',revision:0,published:false,members:[],data:[]})
+  const other=identity(issuer,'member')
+  const receipt=await api.repository(id,{revision:0,members:[other]})
+  assert.deepEqual(receipt.members,[other])
+  assert.equal(receipt.revision,1)
+  await assert.rejects(api.repository(id,{revision:0,members:[]}))
+  assert.deepEqual((await api.shared()).items,[])
+  await assert.rejects(api.sharedVersion(id))
   assert.equal((await api.reuse(id)).archive,archive)
   assert.equal((await api.reuse(id)).archive,archive)
   assert.throws(()=>session('https://elsewhere.example',send,{origin,access_token:'test-data'}))
@@ -383,4 +391,70 @@ test('本人整卷读回允许审核信息，列表和其他接口保持原限�
   await assert.rejects(api.datasets())
   const excess=session(origin,async()=>Response.json({...body,extra:'x'.repeat(512*1024)}),{origin,access_token:'author'})
   await assert.rejects(excess.data(id))
+})
+
+test('个人 CLI 经文件摘要和仓库基线确认后才修改团队，目标和版本不能串用',async t=>{
+  const home=await privateHome(t)
+  const {send,close,pool}=fixture()
+  t.after(close)
+  const before=process.env.HOME
+  process.env.HOME=home
+  try{
+    const {mkdir}=await import('node:fs/promises')
+    const dir=join(home,'.skillplus')
+    await mkdir(dir,{mode:0o700})
+    const profile='c'.repeat(32)
+    await writeFile(join(dir,digest(origin)+'-'+profile+'.json'),JSON.stringify({origin,access_token:'test-data'}),{mode:0o600})
+    const api=session(origin,send,{origin,access_token:'test-data'})
+    const archive=sample('math')
+    const manifest={skill_id:'math',name:'分数',version:'1',publisher:identity(issuer,subject),category:'business',
+      package_digest:digest(archive),sources:[],dependencies:[],datasets:[],capabilities:[]}
+    const {id}=await api.save({manifest,archive})
+    const args=['--origin',origin,'--profile',profile]
+    const file=join(home,'change.json')
+    const body=JSON.stringify({id,revision:0,members:[identity(issuer,'reader')]})
+    await writeFile(file,body,{mode:0o600})
+    const input=['repo-set',id,...args,'--base-file',file,'--reviewed']
+    await assert.rejects(run([...input,digest('wrong')],send))
+    const result=await run([...input,digest(body)],send)
+    assert.deepEqual(result,await run(['repo-get',id,...args],send))
+    assert.deepEqual(result.members,[identity(issuer,'reader')])
+    const share=['share',id,...args,'--reviewed',digest(manifest)]
+    await assert.rejects(run(share,send))
+    await assert.rejects(run([...share,'--private','--public'],send))
+    await assert.rejects(run([...args,'mine','--public'],send))
+    await assert.rejects(run([...share,'--private'],send))
+    const {scanOne}=await import('../src/registry/scanner.ts')
+    await scanOne(pool,async()=>({status:'clean',engine:'ClamAV/1.5.0/31234'}),()=>now*1000)
+    const key=identity(issuer,'next')
+    const invite=[...share,'--private','--member',key]
+    const beforeInvite=await api.repository(id)
+    const preview=await run([...invite,'--dry-run'],send) as any
+    assert.equal(preview.status,'preview')
+    assert.equal(preview.effect,'invite')
+    assert.equal(preview.member_count,2)
+    assert.equal(preview.versions,1)
+    assert.ok(!JSON.stringify(preview).includes(key))
+    assert.deepEqual(await api.repository(id),beforeInvite)
+    const shared=await run(invite,send) as any
+    assert.equal(shared.visibility,'private')
+    assert.equal(shared.member_count,2)
+    assert.deepEqual(await run(invite,send),shared)
+    await assert.rejects(run([...share,'--public','--member',key],send))
+    const publicPreview=await run([...share,'--public','--dry-run'],send) as any
+    assert.equal(publicPreview.effect,'submit')
+    assert.equal(publicPreview.current_visibility,'private')
+    assert.equal(publicPreview.requested_visibility,'public')
+    assert.deepEqual((await api.reuse(id)).reviews,[])
+    const review=await run([...share,'--public'],send) as any
+    assert.equal((await run([...share,'--public','--dry-run'],send) as any).effect,'pending')
+    assert.equal(review.status,'pending')
+    assert.match(review.review_digest,/^[0-9a-f]{64}$/)
+    assert.equal((await api.repository(id)).visibility,'private')
+    await assert.rejects(run(invite,send))
+    await assert.rejects(run([...input,digest(body)],send))
+  }finally{
+    if(before===undefined)delete process.env.HOME
+    else process.env.HOME=before
+  }
 })

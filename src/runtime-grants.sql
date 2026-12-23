@@ -25,6 +25,11 @@ CREATE TEMP TABLE os_write_access (
   relation name PRIMARY KEY, ins text, upd text
 ) ON COMMIT DROP;
 INSERT INTO pg_temp.os_write_access VALUES
+  ('repository_profile','*','visibility,published,revision'),
+  ('repository_member','*','active'),
+  ('repository_gate','*','mode'),
+  ('repository_reader','*','active'),
+  ('repository_window','*',NULL),
   ('principal_link',NULL,'lock_hint'),
   ('dataset_grant',NULL,'lock_hint'),
   ('dataset_scope',NULL,'lock_hint'),
@@ -110,6 +115,7 @@ ALTER TABLE guest_execution ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL 
 
 GRANT USAGE ON SCHEMA :"os_schema" TO :"os_runtime";
 GRANT SELECT ON principal_link,dataset_grant,dataset_scope,frozen_grant,binding,operation_receipt,
+  repository_profile,repository_member,repository_reader,repository_gate,repository_window,
   skill_publisher,skill_version,publication,verified_publisher,review_admin,private_skill,publication_review,
   dataset_publisher,hosted_dataset,dataset_record,private_dataset,dataset_review,
   dataset_head,dataset_append_part,dataset_append_receipt,

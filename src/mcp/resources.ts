@@ -43,7 +43,7 @@ export function mountMcp(app:Router,handlers:Record<string,Handler>,guide?:strin
   ]
   const trials=[
     tool('trial.inspect','查看游客可读章节和试用期限，不开始计时',targetFields,handlers.inspectTrial),
-    tool('trial.read','读取对游客开放的章节，首次有效取得开始计时',[...targetFields,'scope','operation'],
+    tool('trial.read','读取已开放的章节，仅限时数据首次有效取得才开始计时',[...targetFields,'scope','operation'],
       handlers.readTrial,['uid','limit','cursor','format'])
   ]
   const basic=tools.filter(t=>['catalog.search','version.resolve','package.fetch'].includes(t.name))
