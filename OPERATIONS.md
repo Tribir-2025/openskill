@@ -28,6 +28,27 @@
 - **扫描与审核**  将 `clamdSocket` 指向可访问的 ClamAV 套接字，保持签名库更新。技能正文、清单与数据集分别核对扫描结果和发布权限。申请公开发布需经独立审核。
 - **可选服务**  异步执行与结算默认关闭。启用前分别核对[任务角色](src/task-worker-grants.sql)和[结算角色](src/settlement-grants.sql)。请勿将付款确认权限授予通用接口账号。
 
+## 独立收银入口
+
+收银页面由独立进程提供，默认关闭。仅在具备独立身份客户端、可信宿主、公钥与支付通道的环境中启用。
+在 `application.json` 设置 `checkout.enabled`、`checkout.clientId` 和 `checkout.port`。
+收银客户端与 API、审核和智能体客户端分开注册，使用固定的 `accounts.audience` HTTPS 源及
+`/checkout/callback` 回调，开启授权码流程、S256、近期多因素验证和 `checkout:confirm` 范围。
+仅向收银进程注入 `OPENSKILL_CHECKOUT_SECRET` 与 PEM 格式的 `OPENSKILL_CHECKOUT_PRIVATE_KEY`，
+其公钥应与 `trust.confirmationKey` 一致。收银进程无需数据库或商户密钥。
+
+用 `node src/checkout.ts` 在本机回环地址运行。网关将同源 `/checkout/` 转发到该进程，
+`/v1/` 仍交给 API。网关限制请求速率，禁止缓存，关闭链接路径、回调参数、请求头及正文日志。
+短期链接、登录状态和确认凭证仅在当前进程内保存，使用单实例或会话亲和。进程重启后从原应用重新打开。
+
+- 受信宿主取得数据库报价后，以同一资源读取票据向 `POST /checkout/links` 提交
+  `binding_id`、`action`（read）、`scope`、原请求使用的可选 `uid`、报价的 `intent` 与 `revision`。
+  不提交金额、收款地址或身份字段。返回的 `checkout_url` 仅供本人浏览器一次性打开，最长有效 60 秒。
+- 登录后由收银进程按当前绑定查询报价，用户核对发布者、技能、数据库、权益及金额并主动确认后，
+  才向原有 v1 接口请求微信付款码。若报价变化或请求中断，先重新查询。付款结果以服务端订单状态为准。
+- 这是宿主与本人浏览器之间的交互。SkillPlus 仍只返回既有报价，命令行、Python 宿主库和智能体
+  都不代为确认支付，也不接收收银密钥、登录凭证或付款码。
+
 ## 发布前检查
 
 在与服务相同的运行环境下执行以下命令。将 `web` 替换为已配置的应用标识。

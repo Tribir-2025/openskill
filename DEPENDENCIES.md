@@ -1,4 +1,11 @@
 # OpenSkill 运行时依赖复核
+## 2026-12-17　收银二维码
+
+仅使用 [Kazuhiko Arase 的 qrcode-generator 2.0.4](https://github.com/kazuhikoarase/qrcode-generator/tree/83b7e8fe3fddd3b0368dbafd6ce56995bd25e3c8/js)，MIT。2011-12-22 创建，2026-02-14 最近推送，2399 Star、712 Fork，未归档。维护频率偏低且分叉比例较高，缺完整增长曲线，逐一核对 npm 仓库地址、gitHead、全部 30 个文件与原作者提交的 Git blob，一致。2025-08-07 发布，未使用同名分叉。
+
+- 官方 npm 归档 SHA-256 为 02e2e18a99a90b02dad940851f59b7c3c5fd1ab79cbdece8595cb06328878159。锁定 SHA-512，并用指纹 DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U 的 npm 登记公钥核验 ECDSA 签名。Windows Defender 4.18.26110.10、特征库 1.467.35.0 分别扫描归档与解包目录，未报告威胁。
+- 当日按名称和版本查询 GHSA 和 OSV 均无匹配，无法排除未披露问题。无运行依赖、安装钩子，未运行上游测试或实验子项目。核对两种模块入口，无联网、文件、系统凭据读取和动态执行。仅在收银进程用 ESM 入口对已核验的微信支付地址在内存中编码，限制长度，禁止提交外部制码服务。
+
 
 ## 2026-12-17　WSL 独立扫描服务实测
 
