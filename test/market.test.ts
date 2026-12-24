@@ -7,6 +7,28 @@ import {digest} from '../src/db.ts'
 import {buildApp} from '../src/server.ts'
 import {marketPage} from '../src/market.ts'
 
+test('首页与翻页错误页在服务端输出网站备案号并链接工信部',async t=>{
+  t.mock.property(process,'env',{...process.env,OPENSKILL_ICP_NUMBER:'  京ICP备00000000号-1  '})
+  const {pool,sqlite}=database()
+  const app=buildApp(pool,{issuers:{}})
+  t.after(async()=>{await app.close();sqlite.close()})
+  for(const [url,status] of [['/',200],['/?cursor=invalid',400]] as const){
+    const page=await app.inject(url)
+    assert.equal(page.statusCode,status)
+    const footer=page.body.match(/<footer>[\s\S]*?<\/footer>/)?.[0]??''
+    assert.match(footer,/<a href="https:\/\/beian\.miit\.gov\.cn\/"[^>]*>京ICP备00000000号-1<\/a>/)
+  }
+})
+
+test('备案号留空时省略链接，配置只作为文本显示',t=>{
+  t.mock.property(process,'env',{...process.env,OPENSKILL_ICP_NUMBER:'  '})
+  assert.doesNotMatch(marketPage(null,false,false),/beian\.miit\.gov\.cn/)
+  process.env.OPENSKILL_ICP_NUMBER='<b>示例</b>'
+  const page=marketPage(null,false,false)
+  assert.match(page,/&lt;b&gt;示例&lt;\/b&gt;/)
+  assert.doesNotMatch(page,/<b>示例<\/b>/)
+})
+
 test('目录按本页计数，保留翻页和登录入口，卡片只展示公开摘要',()=>{
   const item={skill_id:'demo.notes',name:'笔记 & <练习>',version:'1',category:'tool',
     material_requirement:'optional',datasets:[{database_id:'sample-data',data_version:'1'}],

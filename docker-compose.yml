@@ -14,6 +14,7 @@ services:
     environment:
       - OPENSKILL_DB_PASSWORD
       - OPENSKILL_INTROSPECTION_SECRET
+      - OPENSKILL_ICP_NUMBER
     volumes:
       - ./src:/service/src:ro
       - ./catalog:/service/catalog:ro

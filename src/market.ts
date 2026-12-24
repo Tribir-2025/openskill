@@ -82,6 +82,7 @@ function directory(page:Page|null,more:boolean,invalid:boolean){
 }
 
 export function marketPage(page:Page|null,more:boolean,login:boolean,invalid=false){
+  const icpNumber=process.env.OPENSKILL_ICP_NUMBER?.trim()
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>OpenSkill · 技能市场</title>
@@ -139,6 +140,8 @@ export function marketPage(page:Page|null,more:boolean,login:boolean,invalid=fal
 </main>
 <footer><div class="wrap">OpenSkill · 技能市场
   <a href="/v1/catalog?app=web&amp;channel=${encodeURIComponent(marketScope.channel)}&amp;purpose=learn">查看公开目录 JSON ${icon('external')}</a>
-</div></footer>
+</div>
+${icpNumber?`<div class="filing"><a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">${escape(icpNumber)}</a></div>`:''}
+</footer>
 </body></html>`
 }
