@@ -57,7 +57,7 @@ export async function renew(db:Connection, session:string, task_id:string, now:(
   requireThat(session,'请回到原登录会话',401)
   const {rows:[task]} = await db.query(`SELECT t.task_id FROM guest_task t JOIN guest_execution x ON x.task_id=t.task_id JOIN skill_version v
     ON v.skill_id=t.skill_id AND v.version=t.version WHERE t.task_id=$1 AND t.session_digest=$2
-    AND v.isolated=0 AND v.manifest_digest=x.manifest_digest FOR SHARE`,[task_id,digest(session)])
+    AND v.isolated=0 AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private') AND v.manifest_digest=x.manifest_digest FOR SHARE`,[task_id,digest(session)])
   requireThat(task,'请在原登录会话中续领凭证',401)
   const token = randomBytes(32).toString('base64url')
   const issued = now()
@@ -68,7 +68,7 @@ export async function renew(db:Connection, session:string, task_id:string, now:(
 }
 
 async function checkVersion(db:Connection,task:Row) {
-  const {rows:[row]}=await db.query('SELECT * FROM skill_version WHERE skill_id=$1 AND version=$2 FOR SHARE',
+  const {rows:[row]}=await db.query(`SELECT * FROM skill_version v WHERE skill_id=$1 AND version=$2 AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private') FOR SHARE`,
     [String(task.skill_id),String(task.version)])
   const manifest=verify(row)
   requireThat(digest(manifest)===task.manifest_digest && manifest.capabilities.includes(String(task.capability)),
@@ -115,7 +115,7 @@ export async function claimTask(db:Connection,target:TaskFilter,now:()=>number,t
     ${filter}
     AND t.owner_digest IS NOT NULL AND t.state IN ('pending','running') AND x.deadline>$3 AND (x.expires_at IS NULL OR x.expires_at<=$3)
     AND EXISTS (SELECT 1 FROM skill_version v WHERE v.skill_id=t.skill_id AND v.version=t.version
-      AND v.manifest_digest=x.manifest_digest AND v.isolated=0)
+      AND v.manifest_digest=x.manifest_digest AND v.isolated=0 AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private'))
     ORDER BY COALESCE(x.expires_at,x.accepted_at),x.accepted_at,t.task_id LIMIT 1 FOR UPDATE`,params)
   if (!task) return null
   await checkVersion(db,task)

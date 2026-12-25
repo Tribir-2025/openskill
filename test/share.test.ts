@@ -213,3 +213,38 @@ test('拒绝正文中间的本机路径，保留分数、公式和域名中的�
   }
   assert.throws(()=>withRows(option('外部链接 https://catalog.example/home/course.pdf')),/外部链接/)
 })
+
+test('离线打包可明确选用 SkillHub 示例，核对原始字节且仅纳入所选示例',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'examples-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const {example,...input}=brief
+  const file=join(dir,'draft.json'),cases=join(dir,'examples.json')
+  const entry={id:'basic',title:'分数',prompt:example}
+  const source={schemaVersion:1,defaultLocale:'zh-CN',examples:{'zh-cn':[entry],en:[{...entry,prompt:'not selected'}]}}
+  const encode=(v:unknown)=>JSON.stringify(v)
+  const cli=(v:unknown)=>['pack',file,'--root',dir,'--examples-file',cases,'--example-id','basic','--examples-digest',digest(encode(v))]
+  await writeFile(file,encode(input))
+  for(const other of [
+    {...source,examples:{'zh-cn':[entry,entry]}},
+    {...source,examples:{'zh-CN':[entry],'zh-cn':[entry]}},
+    {...source,examples:{'zh-cn':[{...entry,prompt:'password=test'}]}},
+    {...source,examples:{'zh-cn':[entry]},unexpected:true},
+    {...source,examples:{'zh-cn':[entry]},schemaVersion:2}
+  ]){
+    await writeFile(cases,encode(other))
+    await assert.rejects(run(cli(other)))
+  }
+  await writeFile(cases,encode(source))
+  await assert.rejects(run(cli({})))
+  await assert.rejects(run([...cli(source),'--example-locale','fr']))
+  await writeFile(file,encode(brief))
+  await assert.rejects(run(cli(source)))
+  await writeFile(file,encode(input))
+  const result=await run(cli(source)) as any
+  assert.equal(result.example.locale,'zh-cn')
+  assert.equal(result.example.id,'basic')
+  assert.equal(result.example.sha256,digest(encode(source)))
+  const draft=JSON.parse(await readFile(result.draft.path,'utf8'))
+  assert.equal(draft.archive,pack(brief).draft.archive)
+  assert.ok(!JSON.stringify(result).includes('not selected'))
+})

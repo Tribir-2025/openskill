@@ -1,7 +1,9 @@
 import {randomUUID} from 'node:crypto'
 import {digest,requireThat,transaction,type Connection,type Pool} from '../db.ts'
 import {authenticate,permit,type Accounts,type Actor} from './authorization.ts'
-import type {Router,Request} from '../routes.ts'
+import {identify} from './identity.ts'
+import {report} from '../registry/scanner.ts'
+import type {Router,Request,Auth} from '../routes.ts'
 import type {Manifest,Scope} from '../registry/version.ts'
 import {containsSecret} from '../registry/checks.ts'
 import {manifestBytes,validatePackage,validatePublic} from '../registry/validation.ts'
@@ -26,15 +28,15 @@ function summary(r:Row) {
   return {id:r.id,skill_id:r.skill_id,version:r.version,manifest_digest:r.manifest_digest,
     name:checked(r).name,scan:r.scan}
 }
-async function mine(db:Connection,actor:Actor,id:string,lock=false) {
-  const {rows:[r]}=await db.query('SELECT * FROM private_skill WHERE owner_id=$1 AND id=$2'+(lock?' FOR UPDATE':''),
+export async function mine(db:Connection,actor:Actor,id:string,lock:boolean|'share'=false) {
+  const {rows:[r]}=await db.query('SELECT * FROM private_skill WHERE owner_id=$1 AND id=$2'+(lock==='share'?' FOR SHARE':lock?' FOR UPDATE':''),
     [actor.id,id])
   requireThat(r,missing,404)
   return r
 }
 
 // 仅影响与隔离原件一致的私库版本，未发布的同名草稿仍按本人权限读取。
-async function isolated(db:Connection,m:Manifest) {
+export async function isolated(db:Connection,m:Manifest) {
   const {rows:[row]}=await db.query(`SELECT isolated FROM skill_version
     WHERE skill_id=$1 AND version=$2 AND manifest_digest=$3 FOR SHARE`,[m.skill_id,m.version,digest(m)])
   return row?.isolated===1
@@ -50,6 +52,16 @@ async function publishingRight(db:Connection,owner:string,m:Manifest,publish=fal
   const {rows:[entry]}=await db.query(`SELECT platform FROM verified_publisher
     WHERE publisher=$1 AND principal_id=$2 AND active=1 FOR SHARE`,[m.publisher,owner])
   requireThat(entry && (!publish || m.category==='business' || entry.platform===1),'请核对发布者登记和平台工具上架资格')
+}
+
+// 恢复公开和首次发布沿用同一套发布者、数据版本和隔离检查。
+export async function validateListing(db:Connection,owner:string,m:Manifest){
+  await publishingRight(db,owner,m,true)
+  for(const d of m.datasets){
+    const {rows}=await db.query(`SELECT author FROM hosted_dataset WHERE database_id=$1 AND data_version=$2
+      AND source_digest=$3 AND author=$4 AND isolated=0 FOR SHARE`,[d.database_id,d.data_version,d.source_digest,d.author])
+    requireThat(rows.length,'请先核对关联数据库的版本、作者和来源',409)
+  }
 }
 
 export async function savePrivateSkill(db:Connection,user:Actor,body:unknown,at:number) {
@@ -85,12 +97,47 @@ export async function savePrivateSkillRecord(db:Connection,user:Actor,body:unkno
   return {created:saved.id===id,skill:summary(saved)}
 }
 
-async function submit(db:Connection,user:Actor,id:string,input:unknown,clock:()=>number) {
+
+// 只允许在已确认关联的账号下新建私有业务版本。不给宿主个人库读权或提审权。
+export function sessionRoutes(app:Router,pool:Pool,auth:Auth,clock:()=>number) {
+  app.post('/v1/app/private-sessions',async request=>{
+    const access=auth.sessionWriter?.(request)
+    requireThat(access,'请确认应用的私存权限')
+    const body=request.body
+    fields(body,['draft'])
+    const draft=body.draft
+    fields(draft,['archive','manifest'])
+    const m=draft.manifest as Manifest
+    requireThat(m && m.publisher==='self' && m.category==='business' && /^session-[0-9a-f]{32}$/.test(m.skill_id)
+      && typeof m.version==='string' && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(m.version)
+      && m.version.split('.').every(n=>Number.isSafeInteger(Number(n)))
+      && [m.dependencies,m.capabilities,m.datasets].every(a=>Array.isArray(a)&&a.length===0),
+      '只接受本人新建的独立业务技能',400)
+    return transaction(pool,async db=>{
+      const owner=await identify(db,access.owner)
+      const user:Actor={id:owner,client:access.owner.host,role:'author',permissions:[],expires:access.expires_at}
+      const skill=await savePrivateSkill(db,user,{archive:draft.archive,manifest:{...m,publisher:owner}},clock())
+      const row=await mine(db,user,String(skill.id),'share')
+      const entry=checked(row)
+      const key=[owner,m.skill_id]
+      const profile=await db.query('SELECT * FROM repository_profile WHERE owner_id=$1 AND skill_id=$2 FOR SHARE',key)
+      const members=await db.query('SELECT principal_id FROM repository_member WHERE owner_id=$1 AND skill_id=$2 AND active=1',key)
+      requireThat(!members.rows.length && (!profile.rows.length||profile.rows[0].visibility==='private')
+        && row.client===user.client && !await isolated(db,entry),'请为此会话另建独立私库',409)
+      if(row.scan==='clean')requireThat(row.engine && row.scan_digest===report(row),'请重新检查文件',409)
+      requireThat(clock()<access.expires_at,'请更新本次投递授权',401)
+      return {id:row.id,scan:row.scan,visibility:'private',skill_id:entry.skill_id,version:entry.version,
+        package_digest:entry.package_digest,manifest_digest:row.manifest_digest}
+    })
+  })
+}
+
+export async function submit(db:Connection,user:Actor,id:string,input:unknown,clock:()=>number,preview=false) {
   fields(input,['channel','app','purpose','manifest_digest'])
   const target=input as Scope
   const {channel,app,purpose}=target
   requireThat([channel,app,purpose].every(segment),invalid,400)
-  const r=await mine(db,user,id,true)
+  const r=await mine(db,user,id,preview?'share':true)
   const m=checked(r)
   requireThat(r.manifest_digest===input.manifest_digest,'版本已变化，请重新核对',409)
   requireThat(!await isolated(db,m),isolatedMessage,409)
@@ -100,6 +147,7 @@ async function submit(db:Connection,user:Actor,id:string,input:unknown,clock:()=
   const review=proof(r,target,key)
   const {rows:[open]}=await db.query(`SELECT id,review_digest FROM publication_review
     WHERE private_id=$1 AND channel=$2 AND app=$3 AND purpose=$4 AND state='pending'`,[id,channel,app,purpose])
+  if(preview)return {effect:open?'pending':'submit'}
   if(open)return open
   await db.query(`INSERT INTO publication_review(id,private_id,channel,app,purpose,review_digest,submitted_by,submitted_at,state)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending')`,[key,id,channel,app,purpose,review,user.client,clock()])
@@ -124,17 +172,20 @@ export function page(rows:Row[],convert:(r:Row)=>Row) {
   return {items:rows.slice(0,25).map(convert),next:rows.length>25?rows[24].id:null}
 }
 
+import {gate} from '../data-policy.ts'
 export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
   return (permission:string,work:(db:Connection,user:Actor,req:Request)=>Promise<unknown>)=>async(req:Request)=>{
+    const input={...req,body:structuredClone(req.body),params:structuredClone(req.params),query:structuredClone(req.query)}
     const user=await auth(req)
     permit(user,permission,clock)
-    return transaction(pool,async db=>{
+    return gate(pool).run(['account',user.id],permission.endsWith(':read')?'read':'write',()=>transaction(pool,async db=>{
+      permit(user,permission,clock)
       if(permission==='review:decide')await staff(db,user)
-      const result=await work(db,user,req)
+      const result=await work(db,user,input)
       permit(user,permission,clock)
       return result
-    })
+    }))
   }
 }
 
@@ -194,14 +245,9 @@ export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,cl
     const {id}=r.params
     const {review:a,manifest:m,owner_id}=await review(db,id)
     requireThat(owner_id!==u.id,'请由其他管理员审核')
-    if(decision==='approve')await publishingRight(db,owner_id,m,true)
+    if(decision==='approve')await validateListing(db,owner_id,m)
     requireThat(a.review_digest===review_digest,'审核内容已变，请重新核实',409)
     const state=decision==='approve'?'approved':'rejected'
-    if(state==='approved')for(const d of m.datasets) {
-      const {rows}=await db.query(`SELECT author FROM hosted_dataset WHERE database_id=$1 AND data_version=$2
-        AND source_digest=$3 AND author=$4 AND isolated=0 FOR SHARE`,[d.database_id,d.data_version,d.source_digest,d.author])
-      requireThat(rows.length,'请先核对关联数据库的版本、作者和来源',409)
-    }
     await db.query('UPDATE publication_review SET state=$1,reason=$2,reviewer=$3,decided_at=$4 WHERE id=$5',
       [state,reason,u.id,clock(),id])
     if(state==='approved')await release(db,id,rank)

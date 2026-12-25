@@ -58,3 +58,53 @@
 
 - 输出目录仅供作者检查。SKILL.md 是公开候选正文，draft.json 是含清单的私有草稿，dataset.json 是独立数据文件。只按用途分别提交，禁止将整个目录上传或分发。
 - 两个版本校验函数取自 Tribir-2025 的 MIT 校验组件 0.1.0，保留 [MIT 原许可](../LICENSE)。许可允许使用、复制、修改和分发，须保留版权与许可声明，软件按原样提供，不附担保。
+
+向原库追加前使用 data-preview 增量文件 --base-file 原库文件，输入两个已核对的本机数据清单。核对目标版本、摘要和新增、跳过、冲突数。冲突先提修订审核。没有冲突仍要核对来源、许可、范围和定价。预览没有上传或审批权限，正式追加使用现有 data-append 和原库回执。
+
+## 分享时选择范围
+
+`share 任务类型` 只借用整理方法。可带 --private 或 --public 表达意向，不会上传或改变目录。完成本地打包、本人确认、save 和扫描后，用返回的版本编号及清单摘要执行下列命令之一。两个参数互斥，省略时不会代选。文件上传用文件摘要，分享版本用清单摘要。
+
+```sh
+node scripts/skillplus.ts share "$id" --private --member "$principal" --reviewed "$manifest_digest" --origin "$origin" --profile "$profile"
+node scripts/skillplus.ts share "$id" --public --reviewed "$manifest_digest" --origin "$origin" --profile "$profile" --channel public --app web --purpose learn
+```
+
+私有分享沿用现有团队。未邀请成员时仅本人可见。可用 --member 增加一名成员，邀请范围包括同仓库已通过检查的历史和未来版本，执行前须明确确认。重复邀请不增加人数。尚有公开申请时须先处理申请。公开分享进入指定渠道审核，pending 表示待审。批准后到公开目录复核。两种分享均不会切换已发布仓库的可见性，变更范围需单独核对 repo-get 和 repo-set。已交付的副本无法收回。数据上传和数据授权独立处理。
+
+## 仓库和数据访问
+
+新建仓库为 private。所有者可邀请团队成员只读使用该仓库中已通过检查的版本，包含以后通过检查的版本。公开检索只列出 public 仓库的已上架版本。首次发布须经独立审核，主动转为私有后，后续发布不会自动恢复公开。
+
+在 SkillPlus 目录运行以下命令，指定服务地址和本人会话。版本编号取自 mine 的个人版本记录。仓库设置覆盖同一所有者、同一技能的全部版本。
+
+```sh
+node scripts/skillplus.ts repo-get "$id" --origin "$origin" --profile "$profile"
+node scripts/skillplus.ts repo-set "$id" --base-file change.json --reviewed "$sha256" --origin "$origin" --profile "$profile"
+node scripts/skillplus.ts shared --origin "$origin" --profile "$profile"
+node scripts/skillplus.ts shared-reuse "$id" --origin "$origin" --profile "$profile"
+```
+
+先读设置，请本人核对变更文件的目标、版本、完整名单与原始字节 SHA-256，再提交。每次仅改一项。以下各行是独立示例，须替换版本编号、当前 revision 和数据库编号。成员与读者使用服务签发的主体标识，空数组清空该名单。冲突时先重读，不自动覆盖。
+
+```jsonl
+{"id":"版本编号","revision":1,"visibility":"private"}
+{"id":"版本编号","revision":2,"members":[]}
+{"id":"版本编号","revision":3,"visibility":"public"}
+{"id":"版本编号","revision":4,"data":{"database_id":"数据库编号","mode":"after_7_days","readers":[]}}
+{"id":"版本编号","revision":5,"data":{"database_id":"数据库编号","mode":"open","readers":[]}}
+```
+
+公开数据默认 open，不需另设授权或试用。可逐库选择 after_7_days，按访问主体、技能、数据库，从首次确认有效交付起连续 168 小时。到期仅限制该库数据。将主体加入该库 readers 可继续访问，移除后重查原期限。切回 open 立即取消期限，重新开启沿用已开始的计时。所有者与团队成员免除此期限。名单不改变既有定价、应用范围和章节许可，也不授予原始数据导出权。配置数据须有数据集写权限。
+
+## 预检与 SkillHub 示例
+
+分享前在完整的版本分享命令上加 `--dry-run`。预检使用本人会话，只核对已保存版本，返回当前及目标可见性、仓库版本总数、预计成员数、该版本引用的库数和提示。invite 表示将邀请成员，private 表示沿用当前团队，submit 表示将提交公开审核，pending 表示已有待审申请。预检不写入仓库、成员或审核单，不返回正文和名单。确认后移除该参数执行，服务端会再次验证。恢复公开需核对各上架渠道仍有匹配的独立审批、有效的扫描、发布资格和未隔离的数据版本。无须等待审核即可转为私有。
+
+若有获准使用的 [SkillHub 示例文件](https://github.com/iflytek/skillhub/blob/v0.2.32/cli/src/services/skill-examples.ts)，可在本地整理稿中省略 example，打包时指定该文件的绝对路径、原始 SHA-256 和单条示例编号。可选语言，缺省取文件声明的默认语言。该文件最多 64 KiB。下面的输入和输出目录均使用绝对路径。
+
+```sh
+node scripts/skillplus.ts pack "$source" --root "$output" --examples-file "$examples" --examples-digest "$sha256" --example-id basic --example-locale zh-CN
+```
+
+只将选中条目的 prompt 写入本地技能示例，继续核验隐私、长度和格式。不会自动寻找、上传整个文件或覆盖整理稿已有示例。输出回执保留示例编号、实际语言与原文件摘要。确认拟公开正文后再保存和分享。

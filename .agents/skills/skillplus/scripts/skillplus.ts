@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto'
 import {selectMethods,withAssist,AssistError} from './assist.ts'
-import {exportDraft} from './share.ts'
+import {exportDraft,previewDelta} from './share.ts'
 import {AccountError,login,logout,openSession} from './account.ts'
 import {parseArgs} from 'node:util'
 import {isAbsolute,join,resolve} from 'node:path'
@@ -249,15 +249,63 @@ async function trial(read:boolean,origin:string,raw:string,send:typeof fetch){
 
 export async function run(args:string[],send:typeof fetch=fetch){
   const {positionals,values:v}=parseArgs({args,allowPositionals:true,strict:true,options:{
+    private:{type:'boolean'},public:{type:'boolean'},member:{type:'string'},'dry-run':{type:'boolean'},
+    'examples-file':{type:'string'},'examples-digest':{type:'string'},'example-id':{type:'string'},'example-locale':{type:'string'},
     base:{type:'string'},'base-digest':{type:'string'},'base-file':{type:'string'},
     datasets:{type:'boolean'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
     limit:{type:'string',default:'20'},channel:{type:'string',default:'public'},
     app:{type:'string',default:'web'},purpose:{type:'string',default:'learn'}
   }})
   const [cmd,id]=positionals
-  check(v['base-file']===undefined || cmd==='pack','仅 pack 可指定原库回执文件')
+  check(!(v.private && v.public),'--private 和 --public 只能选择一个')
+  const visibility=v.private?'private':v.public?'public':undefined
+  check(!visibility||cmd==='share','仅分享时选择仓库可见性')
+  const version=cmd==='share' && /^[0-9a-f-]{36}$/i.test(id??'')
+  check(!v['dry-run'] || version,'仅已保存的版本可预检分享范围')
+  const options=[v['examples-file'],v['examples-digest'],v['example-id'],v['example-locale']]
+  const selecting=options.some(x=>x!==undefined)
+  check(!selecting || (cmd==='pack' && options.slice(0,3).every(Boolean)),'仅打包可指定示例文件、原始摘要和编号')
+  check(v.member===undefined || (version && visibility==='private' && hash(v.member)),'请为私有仓库指定有效的团队成员标识')
+  if(cmd==='share' && (version || v.reviewed!==undefined)){
+    check(version && positionals.length===2 && visibility && v.reviewed && hash(v.reviewed) && !v['base-file'] && !v.base && !v['base-digest'],
+      '请提供已保存的版本编号、清单摘要和 --private 或 --public')
+    const account=await openSession(originOf(v.origin),send,v.profile,false)
+    return account.share(id,v.reviewed,visibility,{channel:v.channel,app:v.app,purpose:v.purpose},v.member,v['dry-run'])
+  }
+  if(cmd==='data-preview'){
+    const base=v['base-file']
+    check(positionals.length===2&&base&&!v.profile&&!v.origin,'请提供原库与本地增量文件')
+    const local=async(name:string)=>{
+      const info=await lstat(name)
+      check(info.isFile()&&!info.isSymbolicLink()&&info.size<=32*1024*1024,'请核对本机数据文件')
+      const bytes=await readFile(name)
+      return {value:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)),hash:sha(bytes)}
+    }
+    const input=await local(id)
+    return {...previewDelta((await local(base)).value,input.value),reviewed:input.hash}
+  }
+  check(v['base-file']===undefined || cmd==='pack'||cmd==='repo-set','仅打包和仓库设置可指定核对文件')
   check((v.base===undefined && v['base-digest']===undefined) || ['data-append','data-cancel'].includes(cmd),
     '请使用 data-append 向原库追加，或用 data-cancel 取消暂存')
+  if(cmd==='data-intent'){
+    check(positionals.length===2 && !v.profile && !v.origin,'请提供本地待核对的数据操作文件')
+    const file=await lstat(id)
+    check(file.isFile() && !file.isSymbolicLink() && file.size<=65536,'请核对输入文件')
+    const data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await readFile(id)))
+    const action=data?.action
+    check(['library','query','inspect','create','update','grant','revoke','rollback','artifact'].includes(action),'请核对操作')
+    const canonical=(x:unknown)=>sha(JSON.stringify(x,(_,item)=>item && typeof item==='object'&&!Array.isArray(item)?
+      Object.fromEntries(Object.keys(item).sort().map(k=>[k,item[k]])):item))
+    const op=action==='artifact'?data.op:action
+    if(action==='artifact')check(['stage','promote','rollback','withdraw','grant','revoke','describe','play','source','chunk'].includes(op),'请核对演示操作')
+    const write=!['library','query','inspect','play','source','chunk','describe'].includes(op)
+    const upload=action==='create'||action==='update'
+    if(upload)check(label(data.title)&&typeof data.content==='string'&&data.content.trim()&&data.content.length<=400,'请核对文档')
+    return {action,op,write,input_ref:canonical(data),bytes:file.size,reviewed:action==='create'?canonical([data.title,data.content]):canonical(data),
+      ...(['source','play'].includes(data.scope)?{scope:data.scope}:{}),
+      ...(hash(data.doc)||segment(data.doc)?{doc:data.doc}:{}),...(hash(data.sha)?{sha:data.sha}:{}),...(hash(data.target_sha)?{target_sha:data.target_sha}:{}),...(hash(data.base_sha)?{base_sha:data.base_sha}:{}),
+      ...(Number.isSafeInteger(data.epoch)?{epoch:data.epoch}:{}),...(segment(data.reader)?{reader:data.reader}:{})}
+  }
   if(cmd==='guest-inspect'||cmd==='guest-read'){
     check(positionals.length===2 && v.profile===undefined,'请提供试读查询参数，不要附带登录会话。')
     return trial(cmd==='guest-read',originOf(v.origin),id,send)
@@ -267,15 +315,18 @@ export async function run(args:string[],send:typeof fetch=fetch){
     const api=client({origin:originOf(v.origin),channel:v.channel,app:v.app,purpose:v.purpose},send)
     const taskId=randomUUID(),sessionId=randomUUID(),methods=selectMethods(id)
     return withAssist({taskId,sessionId,methods},api,borrowed=>({
+      ...(visibility?{requested_visibility:visibility,uploaded:false}:{}),
       methods:methods.map(method=>({method,instructions:borrowed.read(taskId,sessionId,method)})),
       message:'请在当前任务内提炼所选片段，核对后用 pack 本地打包。不要把原始会话传给 OpenSkill。'
     }))
   }
   if(cmd==='pack'){
     check(positionals.length===2,'请指定脱敏后的整理稿')
-    return exportDraft(id,v.root,v['base-file'])
+    return exportDraft(id,v.root,v['base-file'],selecting?{
+      file:v['examples-file']!,sha256:v['examples-digest']!,id:v['example-id']!,locale:v['example-locale']
+    }:undefined)
   }
-  if(['account','login','logout','mine','reuse','save','submit','withdraw',
+  if(['repo-get','repo-set','shared','shared-reuse','account','login','logout','mine','reuse','save','submit','withdraw',
     'data-save','data-append','data-cancel','data-select','data-discard','data-submit','data-withdraw','data-reuse','data-mine'].includes(cmd)){
     const origin=originOf(v.origin)
     check(positionals.length<=2,'请核对操作参数')
@@ -291,6 +342,21 @@ export async function run(args:string[],send:typeof fetch=fetch){
     if(cmd==='logout')return logout(origin,v.profile)
     const account=await openSession(origin,send,v.profile,cmd.startsWith('data-'))
     if(cmd==='account')return account.account()
+    if(cmd==='shared')return account.shared(v.cursor)
+    if(cmd==='shared-reuse')return account.sharedVersion(id)
+    if(cmd==='repo-get')return account.repository(id)
+    if(cmd==='repo-set'){
+      check(positionals.length===2 && v['base-file'] && hash(v.reviewed),'请提供仓库版本编号、变更文件和确认摘要')
+      const file=v['base-file']!
+      const info=await lstat(file)
+      check(info.isFile() && info.size<=65536,'请核对仓库变更文件')
+      const bytes=await readFile(file)
+      check(bytes.length<=65536 && sha(bytes)===v.reviewed,'请重新核对仓库变更文件的 SHA-256')
+      const body=JSON.parse(bytes.toString('utf8'))
+      check(body?.id===id && Number.isSafeInteger(body.revision),'请核对本次变更的目标仓库和基线')
+      const {id:_,...change}=body
+      return account.repository(id,change)
+    }
     if(cmd==='mine')return account.mine(v.cursor)
     if(cmd==='reuse')return account.reuse(id)
     if(cmd==='submit')return account.submit(id,v.reviewed??'',{channel:v.channel,app:v.app,purpose:v.purpose})

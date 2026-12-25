@@ -3,7 +3,7 @@ import {digest,requireThat} from '../db.ts'
 import {signIn} from './authorization.ts'
 import type {Auth,Request} from '../routes.ts'
 
-export type Trust = {issuers:Record<string,string>,verifiedReceivers?:string[],confirmationKey?:string}
+export type Trust = {issuers:Record<string,string>,verifiedReceivers?:string[],workspaceWriters?:string[],sessionWriters?:string[],confirmationKey?:string}
 type Claims = Record<string,unknown> & {iss:string,exp:number,iat:number}
 
 const invalid='请重新取得本次访问票据'
@@ -42,6 +42,12 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
   const receivers=trust.verifiedReceivers??[]
   requireThat(Array.isArray(receivers) && receivers.every(host=>issuers.has(host)),'请核对受信收件服务和验签公钥')
   const verified=new Set(receivers)
+  const apps=trust.workspaceWriters??[]
+  requireThat(Array.isArray(apps)&&apps.every(host=>issuers.has(host)),'请核对受信的资源管理应用')
+  const workspaceWriters=new Set(apps)
+  const writers=trust.sessionWriters??[]
+  requireThat(Array.isArray(writers) && writers.every(host=>issuers.has(host)),'请核对受信的会话私存应用')
+  const sessionWriters=new Set(writers)
   const confirmation=trust.confirmationKey ? publicKey(trust.confirmationKey):undefined
   if (confirmation) requireThat(![...issuers.values()].some(k=>k.equals(confirmation)),'购买确认须使用单独的公钥')
 
@@ -71,10 +77,28 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
   }
 
   return {
+    canManage(request) {
+      try {
+        const c=claims(request)
+        return c.kind==='member_task' && c.action==='submit' && verified.has(c.iss) && label(c.session)
+      } catch {return false}
+    },
     deadline(request) {
       const c=claims(request)
       requireThat(c.kind!=='app_session',mismatch)
       return c.exp*1000
+    },
+    workspaceWriter(request) {
+      const c=claims(request)
+      requireThat(c.kind==='workspace_private' && workspaceWriters.has(c.iss) && !request.transport &&
+        c.exp-c.iat<=60 && c.digest===digest(request.body),mismatch)
+      return {owner:principal(c),expires_at:c.exp*1000}
+    },
+    sessionWriter(request) {
+      const c=claims(request)
+      requireThat(c.kind==='session_private' && sessionWriters.has(c.iss) && !request.transport &&
+        c.exp-c.iat<=60 && c.digest===digest(request.body),mismatch)
+      return {owner:principal(c),expires_at:c.exp*1000}
     },
     login(request) {
       const c=claims(request)
@@ -92,6 +116,7 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
       // 绑定号唯一指向已冻结的任务、渠道、用途、技能和库。取绑定本身不返回题面。
       const verifiedDelivery=c.kind==='resource_verified' && verified.has(c.iss)
       requireThat(c.iss!=='openskill' && (c.kind==='resource'||verifiedDelivery) && label(c.binding_id) &&
+        (target.scope===undefined || (target.projection===c.projection && target.selection===c.selection && target.search_digest===c.search_digest && (!target.projection || verifiedDelivery))) &&
         c.binding_id===target.binding_id && label(c.scope) && (c.uid===null || label(c.uid)) &&
         (target.scope===undefined || (target.scope===c.scope && (target.uid??null)===c.uid)),mismatch)
       return {owner:principal(c),expires_at:c.exp*1000,verifiedDelivery}
@@ -121,6 +146,7 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
       const c=claims(request)
       requireThat(c.iss!=='openskill' && c.kind==='member_task' && label(c.session) && c.action===target.action,mismatch)
       if(target.action==='submit') {
+        if(target.input.capability==='data.manage.v1')requireThat(verified.has(c.iss),mismatch)
         requireThat(c.iss===target.input.app && c.digest===digest(target.input),mismatch)
       } else {
         requireThat(c.digest===digest({task_id:target.task_id}),mismatch)

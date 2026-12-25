@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "contract": {
+    "capability": "data.manage.v1",
+    "skill_id": "data-management",
+    "version": "1.0.0",
+    "purpose": "learn"
+  },
+  "engines": {
+    "statistics": {
+      "package": "pg",
+      "version": "8.23.1",
+      "role": "关系查询与聚合"
+    },
+    "memo": {
+      "package": "toad-cache",
+      "version": "3.7.4",
+      "role": "有界内存缓存"
+    },
+    "intent": {
+      "package": "openai",
+      "version": "7.80.0",
+      "role": "受限需求转换"
+    },
+    "wiki": {
+      "upstream": "https://github.com/Tencent/WeKnora",
+      "tag": "v0.9.1",
+      "image": "wechatopenai/weknora-app@sha256:10d54c8d022b1fd852a4a3b7e23b5a4d5fddb002614c4e94fbc3280820141e1d",
+      "storage": "sqlite-vec",
+      "embedding": "icu-zh-lexical-v1",
+      "mode": "isolated-synthetic-only"
+    }
+  },
+  "candidates": [
+    {
+      "upstream": "https://github.com/eosphoros-ai/DB-GPT",
+      "tag": "v0.8.3",
+      "mode": "quarantined"
+    },
+    {
+      "upstream": "https://github.com/Canner/WrenAI",
+      "tag": "wren-v0.19.0",
+      "mode": "quarantined"
+    }
+  ],
+  "capacity": {
+    "active": 32,
+    "waiting": 1536,
+    "queueMs": 3600,
+    "read": {
+      "burst": 128,
+      "perSecond": 48
+    },
+    "write": {
+      "burst": 80,
+      "perSecond": 20
+    },
+    "control": {
+      "burst": 40,
+      "perSecond": 12
+    },
+    "model": {
+      "burst": 16,
+      "perSecond": 4
+    }
+  }
+}

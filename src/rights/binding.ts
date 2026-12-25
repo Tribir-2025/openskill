@@ -1,3 +1,4 @@
+import {requireMember} from './repository.ts'
 import {proofIssuer} from '../integration.ts'
 import { randomUUID } from 'node:crypto'
 import { identify, type Owner } from '../accounts/identity.ts'
@@ -29,7 +30,7 @@ export async function accept(db:Connection, owner:Owner, request:Intent, now:()=
     const bindings:Binding[] = []
     for (const s of intent.selections) {
       requireThat(s.app === owner.host, '请在已授权的应用中继续')
-      const {manifest} = await resolve(db,s)
+      const {manifest} = await resolve(db,s,principal)
       const source = manifest.datasets.find(d => d.database_id === s.database_id)
       requireThat(source && source.actions.includes(s.action),'请选择已审核的数据库操作')
       const expires_at = await checkGrant(db,principal,owner,s,intent.task_id,source.data_version,now)
@@ -55,6 +56,7 @@ export async function authorized(db:Connection, owner:Owner, id:string, now:()=>
     [id,principal,digest(owner)])
   requireThat(row,'请重新授权本次任务')
   const binding:Binding = JSON.parse(String(row.frozen))
+  await requireMember(db,binding.skill_id,principal)
   const version = await db.query('SELECT * FROM skill_version WHERE skill_id=$1 AND version=$2 FOR SHARE',
     [binding.skill_id,binding.version])
   requireThat(digest(verify(version.rows[0])) === binding.manifest_digest,'请核对原始版本')

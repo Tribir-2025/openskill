@@ -1,3 +1,4 @@
+import {proofIssuer} from '../src/integration.ts'
 import {sample} from './standalone.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -90,9 +91,9 @@ test('v5_t07 仅第一题、外部自报、非冻结版本均无评价资格', a
   const proof = {binding_id:binding.binding_id, completed:true, authoritative_answer:true,
     version:'1', package_digest:manifest.package_digest, task_id:'learn1', event_id:'e1'}
   assert.equal(await api.eligible('external',proof),false)
-  assert.equal(await api.eligible('trusted-app',{...proof,completed:false}),false)
-  assert.equal(await api.eligible('trusted-app',{...proof,version:'2'}),false)
-  assert.equal(await api.eligible('trusted-app',proof),true)
+  assert.equal(await api.eligible(proofIssuer,{...proof,completed:false}),false)
+  assert.equal(await api.eligible(proofIssuer,{...proof,version:'2'}),false)
+  assert.equal(await api.eligible(proofIssuer,proof),true)
 })
 
 test('v5_t07 任务号、跨访客、凭证过期均不可取用或取消，原会话可续领，迟到结果丢弃', async () => {
@@ -197,4 +198,45 @@ test('v5_t07 并发重复任务的两个凭证均有效，换版后可按原会�
   assert.equal(retry.task_id,first.task_id)
   const renewed = await api.renew('visitor',first.task_id)
   assert.equal((await api.status('visitor',renewed)).state,'pending')
+})
+
+import {library} from '../src/resource-library.ts'
+test('资源目录仅聚合冻结范围内的结构题，撤权后立即消失',async t=>{
+  const {pool,sqlite}=database()
+  t.after(()=>sqlite.close())
+  const api=service(pool,()=>100000)
+  await api.publish(approval,manifest,archive)
+  const source=digest('source')
+  sqlite.exec(`INSERT INTO principal_link VALUES ('web','u',2,'person',1);
+    INSERT INTO dataset_grant VALUES ('g','person','web','math','1','bank','v1',4,'learn','learn1','read',900000,NULL,0,'u',2,'public');
+    INSERT INTO hosted_dataset VALUES('bank','v1','owner','${source}',2,0);
+    INSERT INTO frozen_grant VALUES('g',4,'${source}','["one"]');`)
+  for(const key of ['one','two']){
+    sqlite.prepare('INSERT INTO dataset_scope VALUES(?,?,?,?)').run('g',4,source,key)
+    sqlite.prepare('INSERT INTO dataset_record VALUES(?,?,?,?,?,?,?,?)').run(source,key,key,1,'原文','r','q',
+      JSON.stringify({question:{format:'choice-v1'}}))
+  }
+  const get=()=>library(pool,()=>100000,200000,owner,{action:'library',kind:'bank',query:'分数',offset:0,limit:1})
+  const forPackage=(package_digest:string,version='1')=>library(pool,()=>100000,200000,owner,{
+    action:'library',kind:'bank',query:'',offset:0,limit:1,target:{skill_id:'math',version,package_digest}})
+  assert.equal((await forPackage(manifest.package_digest)).total,1)
+  assert.equal((await forPackage(digest('旧包'))).total,0)
+  assert.equal((await forPackage(manifest.package_digest,'2')).total,0)
+  const result=await get()
+  assert.equal(result.items[0]?.count,1)
+  assert.deepEqual(result.items[0].formats,['choice-v1'])
+  assert.equal(JSON.stringify(result).includes('原文'),false)
+  const scopeId=digest(['person','math','bank'])
+  sqlite.exec(`UPDATE repository_profile SET visibility='public' WHERE skill_id='math';
+    INSERT INTO repository_gate VALUES('math','bank','after_7_days');
+    INSERT INTO database_trial(scope_id,principal_id,skill_id,database_id) VALUES('${scopeId}','person','math','bank');
+    INSERT INTO repository_window VALUES('${scopeId}',-604700000,100000)`)
+  assert.equal((await get()).total,0)
+  sqlite.exec("INSERT INTO repository_reader VALUES ('math','bank','person',1)")
+  assert.equal((await get()).total,1)
+  sqlite.exec("UPDATE repository_reader SET active=0")
+  assert.equal((await get()).total,0)
+  sqlite.exec("UPDATE repository_reader SET active=1")
+  sqlite.exec('UPDATE dataset_grant SET revoked_at=101')
+  assert.equal((await get()).total,0)
 })

@@ -1,3 +1,4 @@
+import {channel} from '../src/integration.ts'
 import {sample} from './standalone.ts'
 import { spawn, execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -107,11 +108,11 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
     datasets:[{database_id:'bank',data_version:'v1',author:'teacher',source_digest,actions:['read']}]}
   const seed = (s:string)=>exec('SET search_path TO '+schema+';\n'+s)
   const bind = async (app:string) => {
-    const scope = {channel:'public',app,purpose:'learn'}
+    const scope = {channel,app,purpose:'learn'}
     const owner = {host:app,subject:'u',owner_version:1}
     const identity={owner,session:app}
     seed(`INSERT INTO principal_link VALUES ('${app}','u',1,'principal',1);
-      INSERT INTO dataset_grant VALUES ('${app}','principal','${app}','math','1','bank','v1',1,'learn','task','read',1900000000000,NULL,0,'u',1,'public');`)
+      INSERT INTO dataset_grant VALUES ('${app}','principal','${app}','math','1','bank','v1',1,'learn','task','read',1900000000000,NULL,0,'u',1,'${channel}');`)
     await trusted.publish({...scope,manifest_digest:digest(manifest),rank:1,reviewed:true,permitted:true},manifest,sample('math'))
     const selected = {...scope,skill_id:'math',version:'1',package_digest:manifest.package_digest}
     const page=await api.catalog({...scope,limit:1})
@@ -167,7 +168,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   let logical=at
   const worker=service(pool,()=>logical)
   const target={skill_id:'math',capability:'outline'}
-  const original=await worker.submit('web',{...target,channel:'public',app:'web',purpose:'learn',
+  const original=await worker.submit('web',{...target,channel,app:'web',purpose:'learn',
     version:'1',package_digest:manifest.package_digest,operation:'timeout',input_ref:'approved-input'})
   const staleLease=(await worker.claimTask(target))!
   logical=staleLease.expires_at
@@ -185,7 +186,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   await assert.rejects(worker.renewTask(active))
   assert.equal((await worker.taskReceipt(active)).state,'cancelled')
   const equalLease=service(pool,()=>logical,{leaseMs:60_000,lifetimeMs:60_000})
-  const checked=await equalLease.submit('web',{...target,channel:'public',app:'web',purpose:'learn',
+  const checked=await equalLease.submit('web',{...target,channel,app:'web',purpose:'learn',
     version:'1',package_digest:manifest.package_digest,operation:'recheck',input_ref:'approved-input'})
   let starts=0,verified=0
   const port={
@@ -478,7 +479,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   const visitor=digest('合成游客')
   let visitorTime=at
   const guestApi=httpService(runtime,()=>visitorTime)
-  const inspect={app:'web',channel:'public',purpose:'learn',skill_id:'math',version:'1',
+  const inspect={app:'web',channel,purpose:'learn',skill_id:'math',version:'1',
     package_digest:manifest.package_digest,manifest_digest:digest(manifest),database_id:'bank'}
   await administration(pool,()=>visitorTime).openTrial({...inspect,operation:'open',scopes:['chapter'],
     expires_at:1900000000000},{confirmed:true,evidence_digest:digest('已审核')})
@@ -667,7 +668,7 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
   const manifest={skill_id:'fractions',version:'v1',name:'分数练习',publisher:'平台测试',category:'tool',sources:[],
     package_digest:digest(archive),dependencies:[],datasets:[{database_id:data.database_id,data_version:data.data_version,
       author:owner,source_digest:digest(data),actions:['read']}],capabilities:[]}
-  const scope={channel:'public',purpose:'learn',app:'web'}
+  const scope={channel,purpose:'learn',app:'web'}
   const repeat=<T>(work:()=>Promise<T>)=>Promise.all([work(),work()])
   const {transaction}=await import('../src/db.ts')
   try {
@@ -698,7 +699,7 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
       admin(`REVOKE SELECT(${columns}) ON ${table} FROM ${role}; GRANT SELECT ON ${table} TO ${role};`)
     }
     // 只在临时隔离角色逐一撤权，确认读权限仍在也不能掩盖缺少的写权限。
-    for(const permission of ['UPDATE(started_at) ON database_trial','INSERT ON database_query',
+    for(const permission of ['UPDATE(started_at) ON database_trial','INSERT ON resource_usage_v1','INSERT ON database_query',
       'UPDATE(obtained_at) ON delivery','UPDATE(remaining) ON database_entitlement',
       'UPDATE(position) ON resource_cursor','UPDATE(lock_hint) ON pricing','INSERT ON offer',
       'UPDATE(state) ON database_order',
@@ -751,7 +752,25 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
       }
     }
     assert.equal((await request('other','me/skills/'+id)).statusCode,404)
-    const entries=await repeat(()=>request('author','me/skills/'+id+'/submit',{...scope,manifest_digest:digest(manifest)}))
+    const sharing='me/skills/'+id+'/share'
+    const argsForShare={...scope,manifest_digest:digest(manifest),visibility:'public'}
+    const preview=await request('author',sharing+'-preview',argsForShare)
+    assert.equal(preview.json().effect,'submit')
+    assert.equal((await request('other',sharing+'-preview',argsForShare)).statusCode,404)
+    const repository='me/repositories/'+id
+    assert.equal((await request('author',repository)).json().revision,0)
+    const invite={visibility:'private',manifest_digest:digest(manifest),member:identity(config.issuer,'other')}
+    assert.equal((await request('author',sharing+'-preview',invite)).json().effect,'invite')
+    assert.equal((await request('author',repository)).json().members.length,0)
+    assert.equal((await request('author',sharing,invite)).json().member_count,1)
+    const [previews,entries]=await Promise.all([
+      repeat(()=>request('author',sharing+'-preview',argsForShare)),
+      repeat(()=>request('author',sharing,argsForShare))
+    ])
+    assert.deepEqual(previews.map(r=>r.statusCode),[200,200])
+    assert.ok(previews.every(r=>['submit','pending'].includes(r.json().effect)))
+    assert.equal((await request('author',sharing+'-preview',argsForShare)).json().effect,'pending')
+    assert.equal((await request('author','me/skills/'+id+'/submit',{...scope,manifest_digest:digest(manifest)})).json().id,entries[0].json().id)
     assert.deepEqual(entries.map(r=>r.statusCode),[200,200])
     const review=entries[0].json()
     assert.equal(entries[1].json().id,review.id)
@@ -760,6 +779,13 @@ if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保�
     const decisions=await repeat(()=>request('admin','admin/reviews/'+review.id+'/decision',
       {decision:'approve',reason:'合成凭证',review_digest:review.review_digest}))
     assert.deepEqual(decisions.map(r=>r.statusCode).sort(),[200,409])
+    assert.equal((await actual.search(scope,'fractions')).length,1)
+    const published=(await request('author',repository)).json()
+    const hidden=await request('author',repository,{revision:published.revision,visibility:'private'})
+    assert.equal(hidden.json().visibility,'private')
+    assert.equal((await actual.search(scope,'fractions')).length,0)
+    const restored=await request('author',repository,{revision:hidden.json().revision,visibility:'public'})
+    assert.equal(restored.json().visibility,'public')
     assert.equal((await actual.search(scope,'fractions')).length,1)
     const action={skill_id:manifest.skill_id,version:manifest.version,manifest_digest:digest(manifest),
       operator:reviewer,reason:'合成样本隔离'}

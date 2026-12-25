@@ -232,3 +232,35 @@ CREATE INDEX IF NOT EXISTS dataset_review_queue ON dataset_review(state,id);
 CREATE TABLE IF NOT EXISTS dataset_publisher (
   database_id TEXT PRIMARY KEY, author TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS resource_usage_v1 (
+ delivery_id TEXT NOT NULL REFERENCES delivery(delivery_id), actor_hash TEXT NOT NULL, database_hash TEXT NOT NULL,
+ source_digest TEXT NOT NULL, uid_hash TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>0), obtained BIGINT NOT NULL,
+ PRIMARY KEY(delivery_id,uid_hash));
+CREATE INDEX IF NOT EXISTS usage_by_scope_v1 ON resource_usage_v1(actor_hash,database_hash,obtained);
+
+-- 未发布的同名私库按所有者隔离。一个技能仅有一位经审核的公开仓库所有者。
+CREATE TABLE IF NOT EXISTS repository_profile (
+  owner_id TEXT NOT NULL,skill_id TEXT NOT NULL,visibility TEXT NOT NULL DEFAULT 'private'
+    CHECK(visibility IN ('private','public')),published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0,1)),
+  revision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner_id,skill_id),CHECK(published=1 OR visibility='private')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS published_repository ON repository_profile(skill_id) WHERE published=1;
+CREATE TABLE IF NOT EXISTS repository_member (
+  owner_id TEXT NOT NULL,skill_id TEXT NOT NULL,principal_id TEXT NOT NULL,
+  active INTEGER NOT NULL CHECK(active IN (0,1)),PRIMARY KEY(owner_id,skill_id,principal_id),
+  FOREIGN KEY(owner_id,skill_id) REFERENCES repository_profile(owner_id,skill_id)
+);
+CREATE INDEX IF NOT EXISTS team_catalog ON repository_member(principal_id,active,owner_id,skill_id);
+CREATE TABLE IF NOT EXISTS repository_gate (
+  skill_id TEXT NOT NULL,database_id TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('open','after_7_days')),
+  PRIMARY KEY(skill_id,database_id)
+);
+CREATE TABLE IF NOT EXISTS repository_reader (
+  skill_id TEXT NOT NULL,database_id TEXT NOT NULL,principal_id TEXT NOT NULL,active INTEGER NOT NULL CHECK(active IN (0,1)),
+  PRIMARY KEY(skill_id,database_id,principal_id),FOREIGN KEY(skill_id,database_id) REFERENCES repository_gate(skill_id,database_id)
+);
+CREATE TABLE IF NOT EXISTS repository_window (
+  scope_id TEXT PRIMARY KEY REFERENCES database_trial(scope_id),started_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
+  CHECK(expires_at-started_at=604800000)
+);

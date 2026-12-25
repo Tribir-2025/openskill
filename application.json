@@ -1,6 +1,7 @@
 {
   "integration": {"channel":"public","proofIssuer":"trusted-app","publishers":{}},
   "listen": {"host":"127.0.0.1","port":8780},
+  "checkout": {"enabled":false,"clientId":"openskill-checkout","port":8782},
   "settlement": {"enabled":false,"port":8781,"user":"openskill_settlement","wechat":{"appId":"","merchantId":"","publicKeys":{}},
     "native":{"enabled":false,"serial":"","publicKeyId":"","notifyUrl":""}},
   "taskWorker": {"enabled":false,"host":"","origin":"","user":"openskill_task_worker","caFile":""},

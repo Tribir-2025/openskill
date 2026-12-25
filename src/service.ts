@@ -1,3 +1,6 @@
+import {manage,management} from './data-router.ts'
+import {gate} from './data-policy.ts'
+import {documents, capability as wikiCapability} from './documents.ts'
 import {channel as deliveryChannel} from './integration.ts'
 import {replay,type FrozenSelection} from './channel/publication.ts'
 import {guestRead,inspectTrial,type GuestRead} from './datasets/guest.ts'
@@ -62,7 +65,10 @@ export function service(pool:Pool, clock = Date.now, timing:TaskTiming={leaseMs:
     },
     isolateDataset:(id:string,version:string) => transaction(pool,db=>isolateDataset(db,id,version)),
     inspectTrial:(id:string,input:TrialTarget)=>inspectTrial(pool,id,input,clock),
-    guestRead:(id:string,input:GuestRead,receive:Receiver)=>guestRead(pool,id,input,receive,clock),
+    guestRead:(id:string,input:GuestRead,receive:Receiver)=>{
+      const frozen=structuredClone(input)
+      return gate(pool).run(['guest',id],'read',()=>guestRead(pool,id,frozen,receive,clock))
+    },
     offerStatus(owner:Owner,intent:string,deadline:number,principal:string) {
       const actor={...owner}
       return resourceTransaction(pool,clock,deadline,async(db,now)=>{
@@ -74,8 +80,14 @@ export function service(pool:Pool, clock = Date.now, timing:TaskTiming={leaseMs:
       confirmOffer(pool,owner,target,clock,deadline,merchant,principal),
     interviewPapers:(owner:Owner,input:ScopeRequest,deadline:number)=>interviewPapers(pool,owner,input,clock,deadline),
     authorize:(owner:Owner,input:ScopeRequest,deadline?:number) => authorize(pool,owner,input,clock,deadline),
-    read:(owner:Owner,input:ReadRequest,receive:Receiver,deadline?:number,mode?:Delivery) =>
-      read(pool,owner,input,receive,clock,deadline,mode),
+    read:(owner:Owner,input:ReadRequest,receive:Receiver,deadline?:number,mode?:Delivery,receiptVersion:1|2=1) =>
+      {
+        const snapshot=structuredClone({owner,input,mode})
+        const search=snapshot.input.search
+        const lane=search&&typeof search==='object'&&'need' in search?'model':'read'
+        const work=()=>read(pool,snapshot.owner,snapshot.input,receive,clock,deadline,snapshot.mode,receiptVersion)
+        return typeof mode==='object'?work():gate(pool).run([owner.host,owner.subject],lane,work)
+      },
     catalog: (query:CatalogQuery) => transaction(pool,db => catalogPage(db,query)),
     search: (scope:Scope,skill?:string) => transaction(pool,db => search(db,scope,skill)),
     replay(input:FrozenSelection) {
@@ -93,6 +105,13 @@ export function service(pool:Pool, clock = Date.now, timing:TaskTiming={leaseMs:
     eligible: (issuer:string,proof:Proof) => transaction(pool,db => eligible(db,issuer,proof)),
     submit: (member:Member,input:TaskInput,deadline?:number) => {
       const frozen=structuredClone({member,input})
+      const identity=frozen.member.owner
+      if(frozen.input.capability===management)return manage(pool,clock,deadline,identity,frozen.input)
+      if(frozen.input.capability===wikiCapability){
+        const cmd=(frozen.input as TaskInput & {command?:{action?:string}}).command?.action
+        return gate(pool).run([identity.host,identity.subject],cmd==='revoke'?'control':cmd==='ask'?'model':cmd==='inspect'?'read':'write',
+          ()=>documents(pool,clock,deadline,identity,frozen.input))
+      }
       const {host}=frozen.member.owner
       const {app,channel,purpose}=frozen.input
       const deliveryHost=host===app && channel===deliveryChannel && purpose==='learn' ? host : null

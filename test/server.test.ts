@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {generateKeyPairSync,sign} from 'node:crypto'
 import {database} from './database.ts'
 import {sample} from './standalone.ts'
+import {identity} from '../src/accounts/authorization.ts'
 import {digest,transaction} from '../src/db.ts'
 import {service} from './approved.ts'
 import {buildApp,openPool} from '../src/server.ts'
@@ -194,8 +195,10 @@ test('真实路由公开目录和下载，签名限定绑定、章节、题号�
     package_digest:sel.package_digest,sources:[],capabilities:['outline'],dependencies:[],
     datasets:[{database_id:'bank',data_version:'1',author:'teacher',source_digest,actions:['read']}]}
   await api.publish({...scope,manifest_digest:digest(manifest),rank:1,reviewed:true,permitted:true},manifest,archive)
-  sqlite.exec("INSERT INTO principal_link VALUES ('web','u',1,'person',1);"+
-    "INSERT INTO dataset_grant VALUES ('grant','person','web','math','1','bank','1',1,'learn','task','read',1900000000000,NULL,0,'u',1,'public')")
+  const issuer='https://id.example.org/realm',audience='https://os.example.org'
+  const buyer=identity(issuer,'buyer')
+  sqlite.exec("INSERT INTO principal_link VALUES ('web','u',1,'"+buyer+"',1);"+
+    "INSERT INTO dataset_grant VALUES ('grant','"+buyer+"','web','math','1','bank','1',1,'learn','task','read',1900000000000,NULL,0,'u',1,'public')")
   await api.allowScope('grant',1,source_digest,'chapter')
   const query='?'+new URLSearchParams(scope)
   assert.equal((await app.inject('/ready')).statusCode,200)
@@ -290,7 +293,7 @@ test('真实路由公开目录和下载，签名限定绑定、章节、题号�
   now+=60000
   assert.equal((await call(good)).statusCode,401)
   now=first.expires_at
-  const fresh={iat:now/1000,exp:now/1000+60,principal_id:'person'}
+  const fresh={iat:now/1000,exp:now/1000+60,principal_id:buyer}
   const current=ticket({...grant,...fresh})
   const decision=(await call(current)).json()
   assert.equal(decision.status,'purchase_required')
@@ -329,6 +332,100 @@ test('真实路由公开目录和下载，签名限定绑定、章节、题号�
     assert.equal((await channel.inject({url:path,method:'POST',headers:wrong,payload:native})).statusCode,403)
     assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM database_order').get()?.n,0)
   }
+  const {buildCheckout}=await import('../src/checkout.ts')
+  let sub='buyer',requests=0,active=true,changed=false,fail=false
+  const request:typeof fetch=async(url,options)=>{
+    assert.equal(options?.redirect,'error')
+    if(url===issuer+'/protocol/openid-connect/token')return Response.json({access_token:'local',token_type:'Bearer'})
+    if(url===issuer+'/protocol/openid-connect/token/introspect')return Response.json({active,iss:issuer,sub,
+      aud:audience,client_id:'cashier',scope:'checkout:confirm',token_type:'Bearer',acr:'2',
+      auth_time:now/1000,iat:now/1000,exp:now/1000+600})
+    assert.ok(String(url).startsWith(audience+'/v1/'))
+    if(String(url).endsWith('/confirm')){
+      requests++
+      if(fail)throw Error('不能回显内部消息')
+    }
+    const response=await channel.inject({method:'POST',url:new URL(String(url)).pathname,
+      payload:String(options!.body),headers:options!.headers as Record<string,string>})
+    const body=response.json()
+    if(changed && body.amount)body.amount++
+    return Response.json(body,{status:response.statusCode})
+  }
+  const config={accounts:{issuer,audience,clientId:'api',agentClients:['skillplus'],reviewClient:'control',mfa:'2'},
+    trust:keys,checkout:{enabled:true,clientId:'cashier',port:8782}}
+  const pem=payKey.privateKey.export({format:'pem',type:'pkcs8'}).toString()
+  assert.throws(()=>buildCheckout({...config,checkout:{...config.checkout,enabled:false}},'secret',pem,()=>now,request))
+  const web=buildCheckout(config,'secret',pem,()=>now,request)
+  t.after(()=>web.close())
+  const link=(headers=current,payload:object={...target,intent:offer.intent})=>web.inject({
+    method:'POST',url:'/checkout/links',headers,payload})
+  for(const reject of [await link(explicit),await link({authorization:'Guest '+'A'.repeat(43)}),
+    await link(current,{...target,intent:offer.intent,amount:1}),await link(current,{...target,intent:offer.intent,uid:'b'})]){
+    assert.ok([400,401,403].includes(reject.statusCode))
+    assert.doesNotMatch(reject.body,/checkout_url/)
+  }
+  const open=async()=>{
+    const entry=await link()
+    assert.equal(entry.statusCode,200,entry.body)
+    const address=entry.json().checkout_url
+    assert.match(address,/^https:\/\/os\.example\.org\/checkout\/open\/[a-zA-Z0-9_-]{43}$/)
+    assert.doesNotMatch(entry.body,/principal|owner|chapter|token|code_url/)
+    const begin=await web.inject(new URL(address).pathname)
+    assert.equal(begin.statusCode,303)
+    assert.equal(begin.headers['referrer-policy'],'no-referrer')
+    assert.equal((await web.inject(new URL(address).pathname)).statusCode,401)
+    const state=new URL(String(begin.headers.location)).searchParams.get('state')!
+    const url='/checkout/callback?'+new URLSearchParams({iss:issuer,code:'sample',state})
+    const cookie=String(begin.headers['set-cookie']).split(';')[0]
+    assert.equal((await web.inject(url)).statusCode,401)
+    const callback=await web.inject({url,headers:{cookie}})
+    assert.equal(callback.statusCode,303,callback.body)
+    assert.equal(callback.headers.location,'/checkout/order')
+    assert.match(String(callback.headers['set-cookie']),/HttpOnly/)
+    assert.match(String(callback.headers['set-cookie']),/Secure/)
+    assert.equal((await web.inject({url,headers:{cookie}})).statusCode,401)
+    const next=String(callback.headers['set-cookie']).split(';')[0]
+    assert.notEqual(next,cookie)
+    return next
+  }
+  const view=(cookie:string)=>web.inject({url:'/checkout/order',headers:{cookie}})
+  const pay=(cookie:string,nonce:string,origin=audience)=>web.inject({url:'/checkout/confirm',method:'POST',
+    headers:{cookie,origin,'content-type':'application/x-www-form-urlencoded'},payload:'nonce='+nonce})
+  const nonce=(html:string)=>/name="nonce" value="([a-zA-Z0-9_-]{43})"/.exec(html)![1]
+  sub='stranger'
+  const wrong=await view(await open())
+  assert.equal(wrong.statusCode,403)
+  assert.doesNotMatch(wrong.body,/teacher|bank|nonce"/)
+  sub='buyer'
+  const cookie=await open()
+  const overview=await view(cookie)
+  assert.equal(overview.statusCode,200,overview.body)
+  for(const value of ['¥10.00','teacher','math','bank','1 次','确认并获取微信付款码'])assert.ok(overview.body.includes(value))
+  assert.equal(overview.headers['cache-control'],'no-store')
+  assert.match(String(overview.headers['content-security-policy']),/frame-ancestors 'none'/)
+  assert.doesNotMatch(overview.body,/Bearer|weixin:|author_amount|local|openid-connect/)
+  assert.equal((await pay(cookie,nonce(overview.body),'https://other.example.org')).statusCode,403)
+  assert.equal((await pay(cookie,'bad')).statusCode,403)
+  assert.equal((await web.inject({url:'/checkout/confirm',method:'POST',headers:{cookie,origin:audience,
+    'content-type':'text/plain'},payload:'nonce='+nonce(overview.body)})).statusCode,403)
+  changed=true
+  assert.equal((await pay(cookie,nonce(overview.body))).statusCode,409)
+  assert.equal((await pay(cookie,nonce(overview.body))).statusCode,403)
+  assert.equal(requests,0)
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM database_order').get()?.n,0)
+  changed=false
+  fail=true
+  const failed=await pay(cookie,nonce((await view(cookie)).body))
+  assert.equal(failed.statusCode,503)
+  assert.doesNotMatch(failed.body,/内部消息/)
+  assert.match(failed.body,/重新查询/)
+  fail=false
+  const retry=nonce((await view(cookie)).body)
+  const both=await Promise.all([pay(cookie,retry),pay(cookie,retry)])
+  assert.deepEqual(both.map(r=>r.statusCode).sort(),[303,403])
+  assert.equal(requests,2)
+  assert.match((await view(cookie)).body,/付款码正在生成/)
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM native_charge').get()?.n,1)
   const result=await send()
   assert.equal(result.statusCode,200,result.body)
   const original=result.json()
@@ -345,9 +442,19 @@ test('真实路由公开目录和下载，签名限定绑定、章节、题号�
   const code='weixin://wxpay/bizpayurl?pr=xyz'
   sqlite.prepare("UPDATE native_charge SET state='checking',code_url=?").run(code)
   assert.equal((await lookup()).json().order.native.code_url,code)
+  sqlite.prepare("UPDATE native_charge SET code_url=?").run('https://example.org/not-a-payment-code')
+  assert.doesNotMatch((await view(cookie)).body,/data:image|not-a-payment-code/)
+  sqlite.prepare("UPDATE native_charge SET code_url=?").run(code)
+  const qr=(await view(cookie)).body
+  assert.match(qr,/data:image\/gif;base64,/)
+  assert.doesNotMatch(qr,/weixin:|name="nonce"/)
+  active=false
+  assert.equal((await view(cookie)).statusCode,401)
+  active=true
   assert.equal((await lookup(explicit)).statusCode,403)
   sqlite.prepare('UPDATE native_charge SET expires_at=?').run(now)
   assert.equal((await lookup()).json().order.native.code_url,undefined)
+  assert.doesNotMatch((await view(cookie)).body,/data:image|name="nonce"/)
   sqlite.exec("UPDATE database_order SET state='cancelled'")
   assert.equal((await lookup()).json().order.native,undefined)
   assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM database_order').get()?.n,1)
@@ -575,4 +682,166 @@ test('授权列表只接受绑定查询参数的专用票据，不能换任务�
   assert.deepEqual((await send(ticket(signed))).json(),{items:[],next_cursor:null})
   now+=60000
   assert.equal((await send(ticket(signed))).statusCode,401)
+})
+
+import {channel as dataChannel} from '../src/integration.ts'
+import providers from '../src/data-providers.json' with {type:'json'}
+test('同一数据请求在受信 REST、任务和 MCP 一致，签名禁止替换，模型不能写',async t=>{
+  const {pool,sqlite}=database()
+  const app=buildApp(pool,keys,()=>start)
+  t.after(async()=>{await app.close();sqlite.close()})
+  const contract=providers.contract
+  const command={action:'query',question:'2025 年的题量？',dataset:{task_id:'t',binding_id:'b',scope:'s'}}
+  const payload={...contract,app:'web',channel:dataChannel,operation:'a'.repeat(36),package_digest:digest(contract),
+    input_ref:digest(command),command}
+  const headers=memberTicket('submit',payload)
+  const call=(url:string,body:object,h=headers)=>app.inject({method:'POST',url,headers:h,payload:body})
+  const rest=await call('/v1/data/manage',payload)
+  assert.equal(rest.statusCode,200,rest.body)
+  assert.equal(rest.json().state,'clarify')
+  assert.deepEqual((await call('/v1/tasks',payload)).json(),rest.json())
+  assert.equal((await call('/v1/data/manage',{...payload,operation:'b'.repeat(36)})).statusCode,403)
+  const rpc={jsonrpc:'2.0',id:1,method:'tools/list'}
+  assert.ok((await call('/mcp',rpc)).json().result.tools.some((x:any)=>x.name==='data.query'))
+  const tool=(args:object)=>call('/mcp',{...rpc,method:'tools/call',params:{name:'data.query',arguments:args}},memberTicket('submit',args))
+  assert.deepEqual((await tool(payload)).json().result.structuredContent,rest.json())
+  const write={action:'revoke',doc:'b'.repeat(64)}
+  assert.equal((await tool({...payload,command:write,input_ref:digest(write)})).json().result.isError,true)
+})
+
+test('同一签名下批读逐项校验，无授权项不得影响其他结果，不可夹写',async t=>{
+ const {pool,sqlite}=database()
+ const app=buildApp(pool,keys,()=>start)
+ t.after(async()=>{await app.close();sqlite.close()})
+ const contract=providers.contract
+ async function send(items:object[]){
+   const command={action:'batch',items}
+   const payload={...contract,app:'web',channel:dataChannel,operation:'a'.repeat(36),package_digest:digest(contract),input_ref:digest(command),command}
+   return app.inject({method:'POST',url:'/v1/data/manage',headers:memberTicket('submit',payload),payload})
+ }
+ const item={action:'query',question:'2025年题量？',dataset:{task_id:'t',scope:'s',binding_id:'b'}}
+ const valid=await send([item,{...item,question:'单选题题量？'}])
+ assert.equal(valid.statusCode,200,valid.body)
+ assert.equal(valid.json().items[0].state,'clarify')
+ assert.equal(valid.json().items[1].error,401)
+ sqlite.exec("INSERT INTO principal_link VALUES ('web','u',1,'p',1)")
+ assert.equal((await send([{...item,question:'单选题题量？'}])).json().items[0].error,403)
+ assert.equal((await send([item,{action:'revoke'}])).statusCode,400)
+ assert.equal((await send(Array(33).fill(item))).statusCode,400)
+})
+
+import {report as scanReport} from '../src/registry/scanner.ts'
+import {pack as packSession} from '../.agents/skills/skillplus/scripts/share.ts'
+
+test('宿主只可用专票向已关联的本人私库投递课程，重放不创建版本，不接受换包或撤权',async t=>{
+  const {pool,sqlite}=database()
+  const app=buildApp(pool,{...keys,sessionWriters:['web']},()=>start)
+  const standard=buildApp(pool,keys,()=>start)
+  t.after(async()=>{await app.close();await standard.close();sqlite.close()})
+  const {draft}=packSession({source:'session',publisher:'self',skill_id:'session-'+'a'.repeat(32),
+    version:'1.0.0',name:'计数训练',description:'掌握计数方法',steps:['从一个简单示例开始'],
+    materials:'必须提供练习材料',database_notes:'无',output:'计数结果',example:'数出圆的个数',recovery:'重新核对'})
+  const payload={draft}
+  const headers=ticket({kind:'session_private',digest:digest(payload)})
+  const request={method:'POST' as const,url:'/v1/app/private-sessions',headers,payload}
+  assert.equal((await app.inject(request)).statusCode,401)
+  sqlite.exec("INSERT INTO principal_link VALUES('web','u',1,'person',1)")
+  assert.equal((await standard.inject(request)).statusCode,403)
+  for(const version of ['1.0','x.1.0','1.0.03','1.0.9007199254740993']){
+    const invalid={draft:{...draft,manifest:{...draft.manifest,version}}}
+    const auth=ticket({kind:'session_private',digest:digest(invalid)})
+    assert.equal((await app.inject({...request,headers:auth,payload:invalid})).statusCode,400)
+  }
+  assert.equal((await app.inject({...request,payload:{draft:{...draft,archive:'different'}}})).statusCode,403)
+  const saved=await app.inject(request)
+  assert.equal(saved.statusCode,200,saved.body)
+  assert.equal(saved.json().scan,'pending')
+  assert.equal(saved.json().visibility,'private')
+  assert.equal(saved.json().package_digest,draft.manifest.package_digest)
+  assert.equal((await app.inject(request)).json().id,saved.json().id)
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM private_skill WHERE owner_id='person'").get()?.n,1)
+  sqlite.exec("UPDATE private_skill SET scan='clean',engine='example',scanned_at=10")
+  assert.equal((await app.inject(request)).statusCode,409)
+  sqlite.prepare('UPDATE private_skill SET scan_digest=?').run(scanReport(sqlite.prepare('SELECT * FROM private_skill').get()!))
+  assert.equal((await app.inject(request)).json().scan,'clean')
+  sqlite.exec("UPDATE principal_link SET active=0")
+  assert.equal((await app.inject(request)).statusCode,401)
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM publication_review').get()?.n,0)
+})
+
+test('资源目录只展示关联账号自己的最新私库，拒绝冒名、解绑、超页和替换查询',async t=>{
+  const {pool,sqlite}=database()
+  const app=buildApp(pool,keys,()=>start)
+  t.after(async()=>{await app.close();sqlite.close()})
+  sqlite.exec("INSERT INTO principal_link VALUES ('web','u',1,'person',1)")
+  const command={action:'library',kind:'bank',offset:0,limit:10,query:'数学'}
+  const run=(args:object,sign=args)=>{
+    const body=(c:object)=>({...providers.contract,app:'web',channel:dataChannel,operation:'b'.repeat(36),
+       package_digest:digest(providers.contract),input_ref:digest(c),command:c})
+    return app.inject({method:'POST',url:'/v1/data/manage',headers:memberTicket('submit',body(sign)),payload:body(args)})
+  }
+  for(const id of ['person','other']){
+    sqlite.prepare("INSERT INTO private_dataset(id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan) VALUES(?,?,?,?,?,?,?,0)")
+      .run(id,id,'数学-'+id,'v1','f'.repeat(64),'不应交付原文','pending')
+    sqlite.prepare('INSERT INTO dataset_head VALUES(?,?,?)').run(id,'数学-'+id,id)
+  }
+  const fingerprint=await run({action:'artifact_identity'})
+  assert.deepEqual(fingerprint.json(),{version:1,engine:'artifact_identity',actor:digest(['web','u',1,'person'])})
+  assert.equal((await run({action:'artifact_identity',subject:'other'})).statusCode,400)
+  const response=await run(command)
+  assert.equal(response.statusCode,200,response.body)
+  assert.deepEqual(response.json().items,[{kind:'bank',name:'数学-person',data_version:'v1',state:'processing',origin:'private'}])
+  assert.equal((await run({...command,query:'英语'})).json().total,0)
+  for(let i=0;i<22;i++){
+    const id='bank'+i
+    sqlite.prepare("INSERT INTO private_dataset(id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan) VALUES(?,?,?,?,?,?,?,0)")
+      .run(id,'person',id,'v1','a'.repeat(64),'{}','pending')
+    sqlite.prepare('INSERT INTO dataset_head VALUES(?,?,?)').run('person',id,id)
+  }
+  const pages=await Promise.all([0,10,20].map(async offset=>(await run({...command,query:'bank',offset})).json()))
+  assert.deepEqual(pages.map(p=>p.items.length),[10,10,2])
+  assert.equal(new Set(pages.flatMap(p=>p.items.map((i:any)=>i.name))).size,22)
+  assert.equal((await run({...command,kind:'scene',query:''})).json().total,0)
+  assert.equal((await run({...command,query:'英语'},command)).statusCode,403)
+  for(const extra of [{subject:'other'},{limit:21},{offset:-1},{kind:'raw'}])
+    assert.equal((await run({...command,...extra})).statusCode,400)
+  sqlite.exec('UPDATE principal_link SET active=0')
+  assert.equal((await run(command)).statusCode,401)
+})
+
+test('本人编辑资源锁定版本、扫描、重试和账号代际',async t=>{
+ const {pool,sqlite}=database()
+ const app=buildApp(pool,{...keys,workspaceWriters:['web']},()=>start)
+ t.after(async()=>{await app.close();sqlite.close()})
+ const id='c0e34076-a08b-4019-a216-de4153a4f1a0'
+ const send=(payload:any,kind='workspace_private')=>app.inject({method:'POST',url:'/v1/app/workspace',
+    headers:ticket({kind,digest:digest(payload)}),payload})
+ const resource={name:'计数',items:[{stem:'两个红圆和一个蓝圆共几个？',answer:'3',explanation:''}]}
+ const save={kind:'bank',action:'save',id,revision:id,base:null,resource}
+ const read={kind:'bank',action:'read',id,base:id}
+ assert.equal((await send(save)).statusCode,401)
+ sqlite.exec("INSERT INTO principal_link VALUES ('web','u',1,'person',1)")
+ assert.equal((await send(save,'session_private')).statusCode,403)
+ const created=await send(save)
+ assert.equal(created.statusCode,200,created.body)
+ assert.equal((await send(save)).json().scan,'pending')
+ assert.equal((await send(read)).statusCode,409)
+ const scan=()=>{
+  sqlite.exec("UPDATE private_dataset SET scan='clean',engine='example',scanned_at=10")
+  for(const r of sqlite.prepare('SELECT * FROM private_dataset').all())sqlite.prepare('UPDATE private_dataset SET scan_digest=? WHERE id=?').run(scanReport(r),r.id)
+ }
+ scan()
+ assert.deepEqual((await send(read)).json().resource,resource)
+ const archive={...read,action:'archive',revision:id.slice(0,-1)+'1'}
+ assert.equal((await send(archive)).statusCode,200)
+ assert.equal((await send(archive)).json().scan,'pending')
+ assert.equal((await send({...archive,action:'restore'})).statusCode,409)
+ assert.equal((await send(save)).statusCode,409)
+ scan()
+ assert.equal((await send({kind:'bank',action:'list',offset:0})).json().items[0].archived,true)
+ assert.equal((await send({...archive,base:archive.revision,revision:id.slice(0,-1)+'2',action:'restore'})).statusCode,200)
+ assert.equal((await send({...save,kind:'scene'})).statusCode,400)
+ assert.equal((await send({...save,kind:'scene',resource:{name:'示例',items:[{label:'圆',x:12,y:4,ms:800}]}})).statusCode,200)
+ sqlite.exec("UPDATE principal_link SET active=0")
+ assert.equal((await send(read)).statusCode,401)
 })

@@ -21,7 +21,7 @@ export type FrozenSelection=Selection & {manifest_digest:string}
 export async function replay(db:Connection,input:FrozenSelection) {
   const {channel,app,purpose,skill_id,version,manifest_digest,package_digest}=input
   const {rows:[row]}=await db.query(`SELECT v.* FROM skill_version v
-    WHERE v.skill_id=$1 AND v.version=$2 AND v.manifest_digest=$3 AND EXISTS (
+    WHERE v.skill_id=$1 AND v.version=$2 AND v.manifest_digest=$3 AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private') AND EXISTS (
       SELECT 1 FROM private_skill s JOIN publication_review a ON a.private_id=s.id
       WHERE s.skill_id=v.skill_id AND s.version=v.version AND s.manifest_digest=v.manifest_digest
         AND a.channel=$4 AND a.app=$5 AND a.purpose=$6 AND a.state='approved'
@@ -59,6 +59,11 @@ export async function release(db:Connection,id:string,rank:number) {
   await db.query(`INSERT INTO publication VALUES($1,$2,$3,$4,$5,$6,$7)
     ON CONFLICT(channel,app,purpose,skill_id) DO UPDATE SET version=excluded.version,
     approved_digest=excluded.approved_digest,position=excluded.position`,[channel,app,purpose,skill_id,version,manifest_digest,rank])
+  // 首次审批允许公开。之后即使新版本获批，也保留所有者主动设置的私有状态。
+  await db.query(`INSERT INTO repository_profile(owner_id,skill_id,visibility,published,revision)
+    VALUES($1,$2,'public',1,1) ON CONFLICT(owner_id,skill_id) DO UPDATE SET
+    visibility=CASE WHEN repository_profile.published=0 THEN 'public' ELSE repository_profile.visibility END,
+    published=1,revision=repository_profile.revision+1`,[String(source.owner_id),skill_id])
   const result = await db.query('INSERT INTO first_publication VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING skill_id',
     [channel,skill_id,version])
   return result.rows.length === 1

@@ -25,13 +25,14 @@ SELECT EXISTS (
 \endif
 
 -- 对照 tasks/delivery.ts 的 joined 和 checkVersion。两处整行读取仍逐列列出，后续加列需重新审查。
-CREATE TEMP TABLE os_worker_access (relation name PRIMARY KEY, readable text NOT NULL, writable text NOT NULL)
+CREATE TEMP TABLE os_worker_access (relation name PRIMARY KEY, readable text NOT NULL, writable text)
   ON COMMIT DROP;
 INSERT INTO pg_temp.os_worker_access VALUES
   ('guest_task','task_id,session_digest,operation,request_digest,skill_id,version,capability,input_ref,state,result_ref,owner_digest,delivery_host',
     'state,result_ref'),
   ('guest_execution','task_id,manifest_digest,accepted_at,deadline,attempt_digest,expires_at,receipt_digest,artifact_digest,source_digest,completed_at',
     'attempt_digest,expires_at,receipt_digest,artifact_digest,source_digest,completed_at'),
+  ('repository_profile','skill_id,published,visibility',NULL),
   ('skill_version','skill_id,version,manifest,manifest_digest,archive,isolated,lock_hint','lock_hint');
 
 -- 不叠加接口账号、旧授权或 PUBLIC 带来的多余权限。不授予整表权限，也不允许转授。
@@ -53,7 +54,7 @@ SELECT NOT EXISTS (
 \endif
 
 GRANT USAGE ON SCHEMA :"os_schema" TO :"os_worker";
-SELECT format('GRANT SELECT (%s), UPDATE (%s) ON %I.%I TO %I',
-  readable,writable,current_schema(),relation,:'os_worker')
+SELECT format('GRANT SELECT (%s)%s ON %I.%I TO %I',
+  readable,CASE WHEN writable IS NULL THEN '' ELSE format(', UPDATE (%s)',writable) END,current_schema(),relation,:'os_worker')
 FROM pg_temp.os_worker_access \gexec
 COMMIT;

@@ -84,7 +84,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       if(data.login_url!==origin+'/login')throw new AccountError(reason+unavailable)
       throw new AccountError(reason+'\n请注册或登录 OpenSkill。登录网址 '+origin+'/login\n'+
         '1. 新用户选择“注册”并完成验证，已有账号直接登录。也可选择用第三方账号授权登录 OpenSkill。两个账号独立，登录不会合并。\n'+
-        '2. 返回原应用重新授权，核对数据库和最新价格，由本人确认是否购买。请勿在对话中发送验证码、密码或令牌。')
+        '2. 返回原应用重新授权，联系作者。如需购买，核对数据库和最新价格，由本人确认是否购买。请勿在对话中发送验证码、密码或令牌。')
     }
     if(trial && (status===404 || status===409))
       throw new AccountError('请刷新公开技能版本，核对试读范围和原查询参数。')
@@ -115,6 +115,48 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
   }
   return {
     account,allow,
+    async share(key:string,manifest_digest:string,visibility:'private'|'public',scope:{channel:string,app:string,purpose:string},member?:string,preview=false){
+      check(id(key) && /^[a-f0-9]{64}$/.test(manifest_digest) && ['private','public'].includes(visibility) &&
+        (member===undefined||visibility==='private'&&/^[a-f0-9]{64}$/.test(member)),'请核对分享目标和范围')
+      await allow('library:write')
+      if(visibility==='public')await allow('publication:submit')
+      const result=await request('/me/skills/'+key+(preview?'/share-preview':'/share'),{manifest_digest,visibility,...(visibility==='public'?scope:{member})})
+      if(preview){
+        check(result.status==='preview' && result.id===key && result.manifest_digest===manifest_digest &&
+          result.requested_visibility===visibility && ['private','public'].includes(result.current_visibility) &&
+          (visibility==='public'?['pending','submit']:['invite','private']).includes(result.effect) &&
+          [result.revision,result.versions,result.member_count,result.datasets].every(n=>Number.isSafeInteger(n)&&n>=0) &&
+          Array.isArray(result.warnings),'请核对分享预检回执')
+        return result
+      }
+      check(visibility==='private'?result.id===key && result.visibility==='private' && Number.isSafeInteger(result.member_count):
+        result.status==='pending' && result.requested_visibility==='public' && id(result.id) && /^[0-9a-f]{64}$/.test(result.review_digest),
+        '请核对分享回执')
+      return result
+    },
+    async repository(key:string,change?:Record<string,unknown>){
+      signedIn()
+      check(id(key),'请核对仓库内本人的技能版本编号')
+      if(change)await allow('data' in change?'dataset:write':'library:write')
+      const result=await request('/me/repositories/'+key,change)
+      check(typeof result.skill_id==='string' && Number.isSafeInteger(result.revision) &&
+        ['private','public'].includes(result.visibility)&&Array.isArray(result.members)&&Array.isArray(result.data),
+        '请核对仓库设置回执')
+      return result
+    },
+    async shared(after?:string){
+      signedIn()
+      check(!after||id(after),'请使用团队目录返回的游标')
+      return request('/me/shared-skills'+(after?'?after='+after:''))
+    },
+    async sharedVersion(key:string){
+      signedIn()
+      check(id(key),'请核对团队共享的版本编号')
+      const result=await request('/me/shared-skills/'+key)
+      check(result.id===key && typeof result.archive==='string' && sha(result.archive)===result.manifest?.package_digest,
+        '团队共享的版本摘要不符')
+      return result
+    },
     trial(read:boolean,input:object){
       // 将查询冻结为仅含公开标识的普通对象。直接调用客户端也不能附送正文或私有路径。
       const allowed=['app','channel','purpose','skill_id','version','package_digest','manifest_digest','database_id']

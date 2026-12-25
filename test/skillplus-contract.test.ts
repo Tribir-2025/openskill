@@ -94,7 +94,7 @@ test('受信宿主 v1 的每个操作都必须调用对应方法和服务端路�
   const expected={
     catalog:'GET /v1/catalog', resolve:'GET /v1/skills/math',
     download:'GET /v1/skills/math/1/package',replay:'GET /v1/skills/math/1/replay',
-    bind:'POST /v1/bindings', binding:'GET /v1/bindings/'+task,login:'POST /v1/app/session',
+    manage:'POST /v1/data/manage',bind:'POST /v1/bindings', binding:'GET /v1/bindings/'+task,login:'POST /v1/app/session',
     grants:'POST /v1/grants/list',submit:'POST /v1/tasks',
     renew:'POST /v1/tasks/'+task+'/renew',status:'POST /v1/tasks/'+task+'/status',
     cancel:'POST /v1/tasks/'+task+'/cancel',read:'POST /v1/resources/read',
@@ -114,4 +114,58 @@ test('受信宿主 v1 的每个操作都必须调用对应方法和服务端路�
     covered.add(matches[0])
   }
   assert.deepEqual(new Set(actual),covered,'请评估新接口并同步客户端或标明非宿主用途')
+})
+
+import {run as runCli} from '../.agents/skills/skillplus/scripts/skillplus.ts'
+import {mkdtempSync,writeFileSync,unlinkSync,rmdirSync} from 'node:fs'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+test('本地核对数据操作只给摘要和影响，不回显文档、不联网',async t=>{
+ const root=mkdtempSync(join(tmpdir(),'data-check-'))
+ const file=join(root,'content.json')
+ t.after(()=>{unlinkSync(file);rmdirSync(root)})
+ const command={action:'create',title:'合成',content:'示例文档'}
+ writeFileSync(file,JSON.stringify(command))
+ const view:any=await runCli(['data-intent',file],async()=>assert.fail('不能联网'))
+ assert.equal(view.input_ref,digest(command))
+ assert.equal(view.reviewed,digest([command.title,command.content]))
+ assert.equal(view.write,true)
+ assert.doesNotMatch(JSON.stringify(view),/示例文档/)
+ writeFileSync(file,JSON.stringify({action:'execute'}))
+ await assert.rejects(runCli(['data-intent',file]))
+})
+
+import {previewDelta} from '../.agents/skills/skillplus/scripts/share.ts'
+test('本地增量预览按稳定题号去重，冲突阻止自动合并，变更来源须单独建库',()=>{
+ const a={uid:'a',content:'材料'}
+ const b={uid:'b',content:'材料'}
+ const base={author:'a',database_id:'db',data_version:'1',records:[a]}
+ const delta={...base,data_version:'2',records:[a,b,{...a,content:'不同内容'}]}
+ const result=previewDelta(base,delta)
+ assert.equal(result.conflicts,1)
+ assert.equal(result.skipped,1)
+ assert.equal(result.added,1)
+ assert.equal(result.commit,false)
+ assert.equal(result.base_digest,digest(base))
+ assert.doesNotMatch(JSON.stringify(result),/材料|不同内容/)
+ assert.throws(()=>previewDelta(base,{...delta,database_id:'db-2'}))
+ assert.throws(()=>previewDelta(base,{...delta,author:'b'}))
+})
+
+test('预览复用标准回执并按实际上传字节校验，拒绝过期头和换库',async t=>{
+ const root=mkdtempSync(join(tmpdir(),'preview-check-'))
+ const file=join(root,'delta.json'),receipt=join(root,'base.json')
+ t.after(()=>{unlinkSync(file);unlinkSync(receipt);rmdirSync(root)})
+ const old={author:'creator',database_id:'db',data_version:'1',records:[{uid:'a',content:'内容'}]}
+ const base={id:'11111111-1111-1111-1111-111111111111',source_digest:digest(old)}
+ const delta={...old,data_version:'2',append_to:base,records:[{uid:'b',content:'新内容'}]}
+ const content=JSON.stringify(delta,null,2)+'\n'
+ writeFileSync(file,content)
+ writeFileSync(receipt,JSON.stringify({...base,head_id:base.id,dataset:old}))
+ const view:any=await runCli(['data-preview',file,'--base-file',receipt])
+ assert.equal(view.reviewed,digest(content))
+ assert.equal(view.commit,true)
+ assert.equal(previewDelta(old,{...old,data_version:'2'}).commit,false)
+ assert.throws(()=>previewDelta({...base,dataset:old,head_id:'old'},delta))
+ assert.throws(()=>previewDelta({...base,dataset:old},{...delta,append_to:{...base,source_digest:'wrong'}}))
 })

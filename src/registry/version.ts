@@ -1,3 +1,4 @@
+import {requireMember} from '../rights/repository.ts'
 import {containsSecret} from './checks.ts'
 import {validatePublic} from './validation.ts'
 import { digest, requireThat, type Connection } from '../db.ts'
@@ -33,12 +34,13 @@ export function publicVersion(row:Record<string,unknown>) {
   }
 }
 
-export async function resolve(db:Connection, selection:Selection) {
+export async function resolve(db:Connection, selection:Selection,principal?:string) {
+  if(principal!==undefined)await requireMember(db,selection.skill_id,principal)
   const {channel,app,purpose,skill_id,version,package_digest} = selection
   const {rows:[row]} = await db.query(`SELECT v.* FROM publication p JOIN skill_version v
     ON p.skill_id=v.skill_id AND p.version=v.version AND p.approved_digest=v.manifest_digest
-    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND p.skill_id=$4 AND p.version=$5 FOR SHARE`,
-    [channel,app,purpose,skill_id,version])
+    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND p.skill_id=$4 AND p.version=$5 AND ($6=1 OR NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private')) FOR SHARE`,
+    [channel,app,purpose,skill_id,version,principal===undefined?0:1])
   const manifest = verify(row)
   validatePublic(String(row.archive),manifest)
   requireThat(package_digest === manifest.package_digest,'下载摘要已变化，请刷新目录',409)
@@ -103,7 +105,7 @@ export async function catalogPage(db:Connection, scope:CatalogQuery, skill?:stri
   params.push(count+1)
   const {rows} = await db.query(`SELECT p.position,v.* FROM publication p JOIN skill_version v
     ON p.skill_id=v.skill_id AND p.version=v.version AND p.approved_digest=v.manifest_digest
-    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND v.isolated=0
+    WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND v.isolated=0 AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private')
     ${filter} ORDER BY p.position,p.skill_id LIMIT $${params.length}`,params)
   const last=rows[count-1]
   const next_cursor=rows.length<=count ? null :
@@ -117,4 +119,29 @@ export async function catalogPage(db:Connection, scope:CatalogQuery, skill?:stri
       datasets:m.datasets.map(({database_id,data_version}) => ({database_id,data_version}))}
   })
   return {items,next_cursor}
+}
+
+// 目录只为当前账号所引用的技能批量核对发布摘要与私仓成员，避免每条授权重复搬运和验证技能包。
+export async function visibleVersions(db:Connection,scope:Scope,principal:string,ids:Set<string>){
+  const versions=new Map<string,Manifest>()
+  const all=[...ids]
+  for(let start=0;start<all.length;start+=200){
+    const page=all.slice(start,start+200)
+    const placeholders=page.map((_,i)=>'$'+(1+i)).join(',')
+    await db.query(`SELECT skill_id FROM repository_profile WHERE skill_id IN (${placeholders}) ORDER BY skill_id FOR SHARE`,page)
+    await db.query(`SELECT skill_id FROM repository_member WHERE skill_id IN (${placeholders}) AND principal_id=$${page.length+1} ORDER BY skill_id FOR SHARE`,[...page,principal])
+    const {rows}=await db.query(`SELECT v.* FROM publication p JOIN skill_version v
+      ON v.skill_id=p.skill_id AND v.version=p.version AND v.manifest_digest=p.approved_digest
+      WHERE p.channel=$1 AND p.app=$2 AND p.purpose=$3 AND v.isolated=0
+        AND p.skill_id IN (${page.map((_,i)=>'$'+(5+i)).join(',')})
+        AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=p.skill_id AND rp.published=1
+          AND rp.visibility='private' AND rp.owner_id<>$4 AND NOT EXISTS (SELECT 1 FROM repository_member m
+            WHERE m.skill_id=rp.skill_id AND m.owner_id=rp.owner_id AND m.principal_id=$4 AND m.active=1))
+      FOR SHARE`,[scope.channel,scope.app,scope.purpose,principal,...page])
+    for(const row of rows){
+      const m=publicVersion(row)
+      if(m)versions.set(m.skill_id,m)
+    }
+  }
+  return versions
 }

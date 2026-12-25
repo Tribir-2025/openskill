@@ -265,6 +265,12 @@ test('已登记平台可提交工具，发布者显示名不赋予别人提审�
   assert.equal((await req('alice','me/skills/'+saved.data.id)).data.archive,archive)
   sqlite.exec('UPDATE verified_publisher SET active=1')
   assert.equal((await req('admin',url,body)).status,200)
+  const path='me/repositories/'+saved.data.id
+  const current=(await req('alice',path)).data
+  const hidden=(await req('alice',path,{visibility:'private',revision:current.revision})).data
+  sqlite.exec('UPDATE verified_publisher SET active=0')
+  assert.equal((await req('alice',path,{visibility:'public',revision:hidden.revision})).status,403)
+  assert.equal((await req('alice',path)).data.visibility,'private')
 })
 test('私库拒绝服务凭据、转义空格及带引号的键值，不保存内容',async t=>{
   const {app,save,sqlite,users,req}=setup()
@@ -346,3 +352,102 @@ test('仅开通下载的实例不把游客引向未启用的登录地址',async 
 function serviceFor(app:ReturnType<typeof buildApp>) {
   return app.inject({method:'GET',url:'/v1/catalog?channel=public&purpose=learn&app=web'})
 }
+
+test('私有仓库只能本人和团队访问，公开切换须先审核，撤权后已有引用失效',async t=>{
+  const {app,save,req,submit,scan,catalog,sqlite}=setup()
+  t.after(()=>app.close())
+  const {id}=(await save()).data
+  const path='me/repositories/'+id
+  const preview='me/skills/'+id+'/share-preview'
+  const intent={visibility:'public',manifest_digest:digest(manifest),...scope}
+  assert.equal((await req('alice',preview,intent)).status,409)
+  assert.equal((await req('bob',preview,intent)).status,404)
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM repository_profile').get()?.n,0)
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM publication_review').get()?.n,0)
+  const team='me/shared-skills/'+id
+  const bob=identity(issuer,'bob')
+  const update=(revision:number,change:object)=>req('alice',path,{revision,...change})
+  assert.equal((await req('alice',path)).data.visibility,'private')
+  assert.equal((await req('bob',path)).status,404)
+  assert.equal((await update(0,{visibility:'public'})).status,409)
+  assert.equal((await update(0,{members:[bob]})).status,200)
+  assert.equal((await req('bob',team)).status,404)
+  await scan()
+  assert.equal((await req('alice',preview,intent)).data.effect,'submit')
+  assert.deepEqual(await catalog(),[])
+  assert.equal((await req('bob',team)).data.archive,archive)
+  assert.equal((await req('bob','me/shared-skills')).data.items[0].id,id)
+  assert.equal((await req('bob',path,{revision:1,visibility:'public'})).status,404)
+  assert.equal((await update(1,{members:[]})).status,200)
+  assert.equal((await update(1,{members:[bob]})).status,409)
+  assert.equal((await req('bob',team)).status,404)
+  const a=(await submit(id)).data
+  assert.equal((await req('admin','admin/reviews/'+a.id+'/decision',{decision:'approve',review_digest:a.review_digest,reason:'合成审核'})).status,200)
+  assert.equal((await catalog()).length,1)
+  const published=(await req('alice',path)).data
+  assert.equal(published.visibility,'public')
+  const share='me/skills/'+id+'/share'
+  const payload={visibility:'private',manifest_digest:digest(manifest)}
+  assert.equal((await req('alice',share,payload)).status,409)
+  assert.equal((await req('bob',share,payload)).status,404)
+  const hidden=await update(published.revision,{visibility:'private'})
+  assert.equal((await req('alice',share,{...payload,visibility:'public',...scope})).status,409)
+  assert.equal((await req('alice',share,payload)).data.visibility,'private')
+  assert.equal(hidden.status,200)
+  assert.deepEqual(await catalog(),[])
+  assert.equal((await req('bob',team)).status,404)
+  sqlite.exec("UPDATE skill_version SET isolated=1")
+  assert.equal((await update(hidden.data.revision,{visibility:'public'})).status,409)
+  sqlite.exec("UPDATE skill_version SET isolated=0")
+  const pending=(await submit(id)).data
+  assert.equal((await update(hidden.data.revision,{visibility:'public'})).status,409)
+  assert.equal((await req('alice','me/reviews/'+pending.id+'/withdraw',{})).status,200)
+  assert.equal((await update(hidden.data.revision,{visibility:'public'})).status,200)
+  assert.equal((await catalog()).length,1)
+})
+
+test('公开仓库对每个数据库单独启用或撤销到期授权，成员不能代改',async t=>{
+  const {app,users,save,scan,req,catalog,pool,sqlite}=setup()
+  t.after(()=>app.close())
+  users.alice={...claim('alice'),scope:'library:read library:write publication:submit dataset:write dataset:read'}
+  const datasets=['alpha','beta'].map(database_id=>({database_id,data_version:'1',author:owner,source_digest:digest(database_id),actions:['read']}))
+  for(const d of datasets){
+    const source={author:owner,database_id:d.database_id,data_version:d.data_version,
+      records:[{uid:'a',scope:'chapter',content:'比较二分之一和三分之一的大小。'}]}
+    d.source_digest=digest(source)
+    await service(pool).hostDataset({source_digest:d.source_digest,reviewed:true,permitted:true,
+      quality:source.records.map(record=>({record_digest:digest(record),complete:true,safe_for_practice:true}))},source)
+  }
+  const item={...manifest,datasets}
+  const {id}=(await save({manifest:item})).data
+  await scan()
+  const a=(await req('alice','me/skills/'+id+'/submit',{...scope,manifest_digest:digest(item)})).data
+  assert.equal((await req('admin','admin/reviews/'+a.id+'/decision',{decision:'approve',review_digest:a.review_digest,reason:'测试发布'})).status,200)
+  const path='me/repositories/'+id
+  const current=(await req('alice',path)).data
+  assert.deepEqual(current.data,datasets.map(d=>({database_id:d.database_id,mode:'open',readers:[]})))
+  const data={database_id:'alpha',mode:'after_7_days',readers:[identity(issuer,'bob')]}
+  const change={revision:current.revision,data}
+  assert.equal((await req('bob',path,change)).status,404)
+  assert.equal((await req('alice',path,{...change,data:{...data,database_id:'unknown'}})).status,400)
+  const result=await req('alice',path,change)
+  assert.equal(result.status,200)
+  assert.deepEqual(result.data.data,[data,current.data[1]])
+  assert.equal((await req('alice',path,change)).status,409)
+  assert.equal((await catalog()).length,1)
+  assert.ok(!JSON.stringify(await catalog()).includes(identity(issuer,'bob')))
+  const clear=await req('alice',path,{revision:result.data.revision,data:current.data[0]})
+  assert.deepEqual(clear.data.data,current.data)
+  const hidden=(await req('alice',path,{visibility:'private',revision:clear.data.revision})).data
+  sqlite.exec("UPDATE hosted_dataset SET isolated=1 WHERE database_id='beta'")
+  const show=()=>req('alice',path,{visibility:'public',revision:hidden.revision})
+  assert.equal((await show()).status,409)
+  assert.deepEqual(await catalog(),[])
+  sqlite.exec("UPDATE hosted_dataset SET isolated=0 WHERE database_id='beta'")
+  const other=await save({manifest:{...item,version:'2'}})
+  assert.equal(other.status,200)
+  for(const state of ['pending','checking','error']){
+    sqlite.prepare("UPDATE private_skill SET scan=? WHERE id=?").run(state,other.data.id)
+    assert.equal((await show()).status,409)
+  }
+})

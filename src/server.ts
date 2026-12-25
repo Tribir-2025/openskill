@@ -9,7 +9,9 @@ import {AccountRequired} from './accounts/identity.ts'
 import {transaction,type Pool,RequestError} from './db.ts'
 import {routes,type Router} from './routes.ts'
 import {service} from './service.ts'
-import {authorRoutes} from './accounts/authoring.ts'
+import {repositoryRoutes} from './accounts/repositories.ts'
+import {workspaceRoutes} from './workspace.ts'
+import {authorRoutes,sessionRoutes} from './accounts/authoring.ts'
 import {dataLibraryRoutes} from './accounts/data-library.ts'
 import {provider,signIn,type Accounts,type Settings} from './accounts/authorization.ts'
 import {scanWorker} from './registry/scanner.ts'
@@ -50,7 +52,7 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
       throw new RequestError('请只提交一张访问票据',401)
     const auth=request.headers.authorization
     if(request.routeOptions.url==='/v1/trials/inspect' || request.routeOptions.url==='/v1/trials/read')return
-    if((!auth || /^Guest /i.test(auth)) && request.routeOptions.url?.startsWith('/v1/') &&
+    if((!auth || /^Guest /i.test(auth)) && (request.routeOptions.url?.startsWith('/v1/')||request.routeOptions.url?.startsWith('/v2/')) &&
       (request.method==='POST' || /^\/v1\/(?:me|admin|bindings)\//.test(request.routeOptions.url)))
       throw new RequestError(signIn,auth?403:401)
   })
@@ -115,7 +117,9 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
       UNION ALL SELECT scan_digest,review_digest,NULL,NULL,review_admin.principal_id,NULL
       FROM private_skill,publication_review,review_admin,verified_publisher WHERE FALSE
       UNION ALL SELECT scan_digest,review_digest,NULL,NULL,dataset_publisher.author,NULL
-      FROM private_dataset,dataset_review,dataset_publisher WHERE FALSE`)
+      FROM private_dataset,dataset_review,dataset_publisher WHERE FALSE
+      UNION ALL SELECT NULL,NULL,NULL,NULL,NULL,NULL FROM repository_profile,repository_gate,
+      repository_member,repository_reader,repository_window WHERE FALSE`)
       await db.query(`EXPLAIN INSERT INTO dataset_head(owner_id,database_id,private_id)
         SELECT owner_id,database_id,private_id FROM dataset_head WHERE FALSE
         ON CONFLICT(owner_id,database_id) DO UPDATE SET private_id=excluded.private_id`)
@@ -165,6 +169,8 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
         ON CONFLICT(delivery_id) DO UPDATE SET closed_at=excluded.closed_at,deadline=excluded.deadline,
           reserved=excluded.reserved,source_id=excluded.source_id,obtained_at=excluded.obtained_at,consumed=excluded.consumed`)
       await db.query('EXPLAIN UPDATE database_entitlement SET remaining=remaining WHERE FALSE')
+      await db.query(`EXPLAIN INSERT INTO resource_usage_v1(delivery_id,actor_hash,database_hash,source_digest,uid_hash,bytes,obtained)
+        VALUES ('','','','','',1,0) ON CONFLICT DO NOTHING`)
       await db.query(`EXPLAIN INSERT INTO resource_cursor(cursor_id,query_key,position)
         SELECT cursor_id,query_key,position FROM resource_cursor WHERE FALSE
         ON CONFLICT(query_key,position) DO UPDATE SET position=excluded.position`)
@@ -194,6 +200,9 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
     }
   })
   routes(app as unknown as Router,api,auth,instructions(signIn),accountGuide,expiredGuide)
+  repositoryRoutes(app as unknown as Router,pool,accounts,clock)
+  workspaceRoutes(app as unknown as Router,pool,auth,clock)
+  sessionRoutes(app as unknown as Router,pool,auth,clock)
   authorRoutes(app as unknown as Router,pool,accounts,clock)
   // 保留整卷题号、材料和独立详解。大请求只允许题库保存和逐条审核决定。
   app.addHook('onRoute',route=>{

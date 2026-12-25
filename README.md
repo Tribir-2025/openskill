@@ -112,3 +112,9 @@ curl -fsS 'http://127.0.0.1:8780/v1/catalog?channel=public&app=web&purpose=learn
 Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工具时只接受 config.json 中指定的发布者，默认使用 OpenSkill。可用只读挂载提供本地设置。
 
 开发与发布检查需要 Python 3.11+ 的标准库。每次推送和拉取请求都会运行 `node package-skillplus.ts --check`。检查对照已提交的技能源码、ZIP 和 SHA-256，验证客户端与服务端的目录、下载、宿主路径和绑定契约。发布时 `--release` 还会确认当前提交是远端 main。两个检查均只读。接口变更需同时完成整套测试和真实宿主联验。
+
+## 仓库权限
+
+仓库可见性与数据期限独立。private 只对所有者和团队成员可见，公开目录不收录。public 可公开检索，公开数据默认 open，无需额外授权。仅所有者主动对指定库启用 after_7_days 时，首次有效交付满 7 天后才要求授权。既有受限渠道、章节和付费协议仍单独执行。操作见 [SkillPlus 仓库设置](.agents/skills/skillplus/references/share.md#仓库和数据访问)。
+
+版本分享命令可加 `--dry-run` 核对影响范围。离线打包可以按语言和编号选取 SkillHub 示例，见[操作说明](.agents/skills/skillplus/references/share.md#预检与-skillhub-示例)。

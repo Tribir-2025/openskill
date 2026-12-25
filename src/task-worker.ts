@@ -32,6 +32,7 @@ export async function verifyWorkerRole(pool:Pool,user:string) {
         'state,result_ref'),
       ('guest_execution','task_id,manifest_digest,accepted_at,deadline,attempt_digest,expires_at,receipt_digest,artifact_digest,source_digest,completed_at',
         'attempt_digest,expires_at,receipt_digest,artifact_digest,source_digest,completed_at'),
+      ('repository_profile','skill_id,published,visibility',NULL),
       ('skill_version','skill_id,version,manifest,manifest_digest,archive,isolated,lock_hint','lock_hint')
     )
     SELECT current_user=$1

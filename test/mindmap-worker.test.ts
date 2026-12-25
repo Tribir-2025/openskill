@@ -1,3 +1,4 @@
+import {channel} from '../src/integration.ts'
 import assert from 'node:assert/strict'
 import {generateKeyPairSync} from 'node:crypto'
 import {readFileSync} from 'node:fs'
@@ -14,7 +15,7 @@ import {mindmapPort,runMindmapTask} from '../src/tasks/mindmap.ts'
 import {workerSettings} from '../src/task-worker.ts'
 
 const target={skill_id:'official.mindmap-generator',capability:'mindmap-generator'}
-const scope={channel:'public',app:'web',purpose:'learn'}
+const scope={channel,app:'web',purpose:'learn'}
 
 async function prepare() {
   const {pool,sqlite}=database()

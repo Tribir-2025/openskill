@@ -1,6 +1,6 @@
 import type {FrozenSelection} from './channel/publication.ts'
 import type { service } from './service.ts'
-import { requireThat } from './db.ts'
+import { digest, requireThat } from './db.ts'
 import type { Owner } from './accounts/identity.ts'
 import type { Scope, Selection } from './registry/version.ts'
 import type { GrantQuery } from './rights/discovery.ts'
@@ -18,10 +18,13 @@ export type Request = {query:Record<string,string>,params:Record<string,string>,
 type Reply = {code(status:number):unknown,send():unknown}
 export type Handler = (request:Request,reply?:Reply) => Promise<unknown>
 export type Router = {get(path:string,handler:Handler):unknown, post(path:string,handler:Handler):unknown}
-type ResourceTarget = Readonly<{binding_id:string,action:'read',scope?:string,uid?:string}>
+type ResourceTarget = Readonly<{binding_id:string,action:'read',scope?:string,uid?:string,projection?:string,selection?:string,search_digest?:string}>
 type TaskTarget = Readonly<{action:'submit',input:TaskInput} | {action:'status'|'cancel'|'renew',task_id:string}>
 export type Auth = {
+  canManage?(request:Request):boolean
   deadline?(request:Request):number
+  workspaceWriter?(request:Request):{owner:Owner,expires_at:number}
+  sessionWriter?(request:Request):{owner:Owner,expires_at:number}
   login?(request:Request):{owner:Owner,session:string,expires_at:number}
   grants?(request:Request,input:GrantQuery):Promise<{owner:Owner,expires_at:number}>
   // 可信宿主核对签名、主体、原绑定、章节及限定题号，失败须拒绝。截止为 UTC 毫秒。
@@ -128,14 +131,17 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
   const inspectTrial=trial(false),readTrial=trial(true)
   app.post('/v1/trials/inspect',inspectTrial)
   app.post('/v1/trials/read',readTrial)
-  const access = (read:boolean,receipt=false):Handler => async request => {
+  const access = (read:boolean,receipt=false,receiptVersion:1|2=1):Handler => async request => {
     const transport = request.transport??request
     const body={...request.body as ReadRequest & {delivery_id:string,receipt_digest:string}}
     const {delivery_id,receipt_digest,...original}=body
     const input = Object.freeze(receipt ? original : body)
     const {binding_id,scope,action,uid} = input
     if (action!=='read' || typeof scope!=='string' || !scope.trim()) return {status:'denied'}
-    const {owner,expires_at,verifiedDelivery} = await resource(transport,{binding_id,scope,action,uid})
+    const {owner,expires_at,verifiedDelivery} = await resource(transport,{binding_id,scope,action,uid,
+      ...(['choice-source-v1','choice-index-v1','choice-set-v1','choice-plan-v2'].includes(input.format??'')?
+        {projection:input.format,...(input.search?{search_digest:digest(input.search)}:{}),...(input.uids?{selection:digest(input.uids)}:{})}:{})})
+    if (['choice-source-v1','choice-index-v1','choice-set-v1','choice-plan-v2'].includes(input.format??'') && (!read || !verifiedDelivery || request.transport)) return {status:'denied'}
     if (receipt) {
       requireThat(verifiedDelivery,'请核对受信收件端')
       required(body,['delivery_id','receipt_digest'])
@@ -143,7 +149,7 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
     if (!read) return api.authorize(owner,input,expires_at)
     const mode=receipt ? {delivery_id,receipt_digest}
       : !verifiedDelivery ? 'ordinary' : request.transport ? 'replay' : 'prepare'
-    return api.read(owner,input,receiver(transport),expires_at,mode)
+    return api.read(owner,input,receiver(transport),expires_at,mode,receiptVersion)
   }
   const authorize = access(false), read = access(true)
   app.post('/v1/database-offers/:intent/status',async request=>{
@@ -177,9 +183,13 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
   app.post('/v1/resources/read',read)
   // 只接收签名授权的服务回执，不注册为 MCP 工具。
   app.post('/v1/resources/receipt',access(true,true))
+  app.post('/v2/resources/authorize',authorize)
+  app.post('/v2/resources/read',access(true,false,2))
+  app.post('/v2/resources/receipt',access(true,true,2))
   const submit:Handler = async request => {
     const input = structuredClone(request.body as TaskInput)
     required(input,[...version,'operation','capability','input_ref'])
+    if(input.capability==='data.manage.v1')requireThat(!request.transport,'请由受信宿主提交数据请求')
     const member = await auth.member(request.transport??request,{action:'submit',input})
     return api.submit(member,input,member.expires_at)
   }
@@ -203,9 +213,18 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
     return api[action](member,{task_id,token},member.expires_at)
   }
   const status = task('status'), cancel = task('cancel')
+  const manage:Handler = async request => {
+    const input=structuredClone(request.body as TaskInput & {command?:{action?:string}})
+    required(input,[...version,'operation','capability','input_ref'])
+    requireThat(input.capability==='data.manage.v1','请核对数据管理协议',400)
+    requireThat(!request.transport || ['query','inspect','library'].includes(input.command?.action??''),'仅支持查询')
+    const member=await auth.member(request.transport??request,{action:'submit',input})
+    return api.submit(member,input,member.expires_at)
+  }
+  app.post('/v1/data/manage',manage)
   app.post('/v1/tasks',submit)
   app.post('/v1/tasks/:task_id/renew',renew)
   app.post('/v1/tasks/:task_id/status',status)
   app.post('/v1/tasks/:task_id/cancel',cancel)
-  mountMcp(app,{catalog,resolve,download,authorize,read,submit,status,cancel,inspectTrial,readTrial},loginGuide,accountGuide,auth.deadline,expiredGuide)
+  mountMcp(app,{manage,catalog,resolve,download,authorize,read,submit,status,cancel,inspectTrial,readTrial},loginGuide,accountGuide,auth.deadline,expiredGuide,auth.canManage)
 }

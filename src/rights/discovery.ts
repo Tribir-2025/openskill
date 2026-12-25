@@ -34,7 +34,9 @@ export async function grants(db:Connection,owner:Owner,input:GrantQuery,now:()=>
     JOIN hosted_dataset h ON h.source_digest=f.source_digest AND h.database_id=g.database_id AND h.data_version=g.data_version
     WHERE g.principal_id=$1 AND g.host=$2 AND g.subject=$3 AND g.owner_version=$4 AND g.task_id=$5
       AND g.channel=$6 AND g.purpose=$7 AND g.expires_at>$8 AND g.revoked_at IS NULL AND g.action='read'
-      AND v.isolated=0 AND h.isolated=0 ${filter} ORDER BY g.grant_id,s.scope LIMIT 21 FOR SHARE`,args)
+      AND v.isolated=0 AND h.isolated=0 AND NOT EXISTS (SELECT 1 FROM repository_profile rp WHERE rp.skill_id=v.skill_id AND rp.published=1 AND rp.visibility='private'
+        AND rp.owner_id<>g.principal_id AND NOT EXISTS (SELECT 1 FROM repository_member m
+          WHERE m.skill_id=rp.skill_id AND m.owner_id=rp.owner_id AND m.principal_id=g.principal_id AND m.active=1)) ${filter} ORDER BY g.grant_id,s.scope LIMIT 21 FOR SHARE`,args)
   const items=rows.slice(0,20).flatMap(r=>{
     const m=publicVersion(r)
     if(!m || !m.datasets.some(d=>d.database_id===r.database_id && d.data_version===r.data_version &&

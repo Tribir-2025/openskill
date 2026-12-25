@@ -169,7 +169,24 @@ export function pack(raw:unknown,base?:unknown) {
   return {draft:{archive,manifest},dataset}
 }
 
-export async function exportDraft(input:string,root?:string,baseFile?:string) {
+type ExampleSelection={file:string,sha256:string,id:string,locale?:string}
+async function selectExample(input:unknown,selection:ExampleSelection){
+  check(input && typeof input==='object' && !Array.isArray(input) && !Object.hasOwn(input,'example'),
+    '已有示例不能被覆盖，请只选择一个来源')
+  const {file,sha256,id,locale}=selection
+  check(isAbsolute(file) && /^[a-f0-9]{64}$/.test(sha256) && id,'请核对示例文件、编号和原始摘要')
+  const info=await lstat(file)
+  check(info.isFile() && info.size<=MAX_EXAMPLES_BYTES,'请使用不超过 64 KiB 的普通示例文件')
+  const parsed=parseSkillExamples(await readFile(file))
+  check(parsed.state==='ready' && parsed.digest===sha256,'请核对 SkillHub 示例格式和文件摘要')
+  const language=Object.keys(parsed.items).find(k=>k.toLowerCase()===(locale??parsed.defaultLocale).toLowerCase())
+  const item=language && parsed.items[language].find(entry=>entry.id===id)
+  check(language && item,'请确认指定语言下有该示例')
+  // 仅选择一条提示，继续使用原有的打包校验与隐私检查。
+  return {input:{...input,example:item.prompt},example:{id,locale:language,sha256}}
+}
+
+export async function exportDraft(input:string,root?:string,baseFile?:string,selection?:ExampleSelection) {
   check(input && isAbsolute(input) && root && isAbsolute(root),'请指定整理稿和输出目录的绝对路径')
   const info=await lstat(input)
   check(info.isFile() && info.size<=33*1024*1024 && (await lstat(root)).isDirectory())
@@ -181,7 +198,9 @@ export async function exportDraft(input:string,root?:string,baseFile?:string) {
     check(stat.isFile() && stat.size<=33*1024*1024)
     base=await read(baseFile)
   }
-  const result=pack(await read(input),base)
+  const raw=await read(input)
+  const selected=selection?await selectExample(raw,selection):null
+  const result=pack(selected?.input??raw,base)
   const {draft,dataset}=result
   const directory=join(await realpath(root),draft.manifest.skill_id.split('.').at(-1)!+'-'+draft.manifest.version)
   await mkdir(directory,{mode:0o700})
@@ -194,8 +213,100 @@ export async function exportDraft(input:string,root?:string,baseFile?:string) {
   const content=await output('draft.json',JSON.stringify(draft))
   const append_to=base?{id:base.id,source_digest:base.source_digest}:undefined
   const data=dataset?await output(base?'delta.json':'dataset.json',JSON.stringify({...dataset,append_to})):null
-  return {skill,draft:content,dataset:data,records:dataset?.records.length??0,
+  return {skill,draft:content,...(selected?{example:selected.example}:{}),dataset:data,records:dataset?.records.length??0,
     ...(base?{base:{id:base.id,source_digest:base.source_digest}}:{}),
     message:base?'仅写入本机。使用 data-append 追加增量，回读整库摘要与草稿一致后再提审。':
       '仅保存到本机。请分别核对拟公开正文和私有数据，再决定是否上传。'}
+}
+
+// 本机预检只显示摘要和计数，服务端提交时仍从权威版本重新校验。
+export function previewDelta(original:any,delta:any) {
+  if(original?.dataset){
+    const {id,source_digest,head_id,dataset}=original
+    check(typeof id==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)&&
+      (!head_id||head_id===id)&&source_digest===digest(dataset)&&delta?.append_to?.id===id&&
+      delta.append_to.source_digest===source_digest,'请核对原库回执、当前头版本和目标库摘要')
+    original=dataset
+  }else check(!delta?.append_to,'请用完整回执预览追加')
+  check(original&&delta&&typeof original.author==='string'&&original.author.trim()&&
+    original.author===delta.author&&typeof original.database_id==='string'&&original.database_id.trim()&&
+    original.database_id===delta.database_id&&typeof original.data_version==='string'&&typeof delta.data_version==='string'&&
+    original.data_version!==delta.data_version&&Array.isArray(original.records)&&Array.isArray(delta.records)&&
+    delta.records.length>0,'请确认相同作者、同一原库和不同版本')
+  const known=new Map<string,string>()
+  let conflicts=0,skipped=0,added=0
+  for(const source of [original,delta]){
+    for(const row of source.records){
+      check(typeof row?.uid==='string'&&row.uid.trim()&&row.uid.trim()===row.uid,'请核对稳定题号')
+      const hash=digest(row)
+      const seen=known.get(row.uid)
+      if(source===original)check(!seen,'原库重号，请先核对')
+      else if(!seen)added++
+      else if(seen===hash)skipped++
+      else conflicts++
+      if(!seen)known.set(row.uid,hash)
+    }
+  }
+  return {base_digest:digest(original),normalized_digest:digest(delta),delta_digest:digest(delta.records),
+    added,skipped,conflicts,commit:added>0&&conflicts===0&&known.size<=65536,records:known.size,
+    database_id:original.database_id,version:delta.data_version}
+}
+
+// 以下示例解析器改编自 iflytek/skillhub v0.2.32，cli/src/services/skill-examples.ts。
+// Apache-2.0，完整许可随包附在 LICENSE。移除宿主文件读取，重命名局部校验函数并翻译注释。
+export interface SkillExample { id: string; title: string; prompt: string }
+export type SkillExamples =
+  | { state: 'ready'; digest: string; defaultLocale: string; items: Record<string, SkillExample[]> }
+  | { state: 'none' }
+  | { state: 'invalid' }
+  | { state: 'unavailable'; retryable: boolean }
+
+export const MAX_EXAMPLES_BYTES = 65_536
+const localePattern = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/
+// 协议中明确列出的空白字符，包括 ASCII 控制字符。
+// eslint-disable-next-line no-control-regex
+const nonWhitespace = /[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]/u
+
+// 仅解析原始字节，摘要按原文计算。
+export function parseSkillExamples(bytes: Uint8Array): SkillExamples {
+  if (bytes.byteLength > MAX_EXAMPLES_BYTES) return { state: 'invalid' }
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes).replace(/^\uFEFF/, '')
+    const value: unknown = JSON.parse(text)
+    if (!exampleRecord(value) || !exactKeys(value, ['schemaVersion', 'defaultLocale', 'examples'])
+      || value.schemaVersion !== 1 || typeof value.defaultLocale !== 'string' || !localePattern.test(value.defaultLocale)
+      || !exampleRecord(value.examples)) return { state: 'invalid' }
+    const languages = Object.keys(value.examples)
+    if (languages.length < 1 || languages.length > 10) return { state: 'invalid' }
+    const normalized = new Set<string>()
+    const items: Record<string, SkillExample[]> = Object.create(null)
+    for (const locale of languages) {
+      const entries = value.examples[locale]
+      if (!localePattern.test(locale) || normalized.has(locale.toLowerCase())
+        || !Array.isArray(entries) || entries.length > 20) return { state: 'invalid' }
+      normalized.add(locale.toLowerCase())
+      const ids = new Set<string>()
+      const cases: SkillExample[] = []
+      for (const entry of entries) {
+        if (!exampleRecord(entry) || !exactKeys(entry, ['id', 'title', 'prompt']) || typeof entry.id !== 'string'
+          || entry.id.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(entry.id) || ids.has(entry.id)
+          || !textWithin(entry.title, 80) || !textWithin(entry.prompt, 4000)) return { state: 'invalid' }
+        ids.add(entry.id)
+        cases.push({ id: entry.id, title: entry.title, prompt: entry.prompt })
+      }
+      items[locale] = cases
+    }
+    if (!normalized.has(value.defaultLocale.toLowerCase())) return { state: 'invalid' }
+    return { state: 'ready', digest: createHash('sha256').update(bytes).digest('hex'), defaultLocale: value.defaultLocale, items }
+  } catch { return { state: 'invalid' } }
+}
+
+function exampleRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+function exactKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key))
+}
+function textWithin(value: unknown, maximum: number): value is string {
+  return typeof value === 'string' && [...value].length <= maximum && nonWhitespace.test(value)
 }

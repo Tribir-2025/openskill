@@ -11,11 +11,47 @@ importers:
       fastify:
         specifier: 5.12.10
         version: 5.12.10
+      openai:
+        specifier: 7.80.0
+        version: 7.80.0
       pg:
         specifier: 8.23.1
         version: 8.23.1
+      qrcode-generator:
+        specifier: 2.0.4
+        version: 2.0.4
+      toad-cache:
+        specifier: 3.7.4
+        version: 3.7.4
 
 packages:
+
+  openai@7.80.0:
+    resolution: {integrity: sha512-rC8hHxlGzmoMkXXA9W+2yGTvUev4tc4BxdFJA5y7Lv0PSP3r/4Smdok/acY2qD9W4kGMjteNaQzBIDHxLBkuUg==}
+    engines: {node: '>=22.0.0'}
+    peerDependencies:
+      '@aws-sdk/credential-provider-node': '>=3.972.0 <4'
+      '@smithy/hash-node': '>=4.3.0 <5'
+      '@smithy/signature-v4': '>=5.4.0 <6'
+      'google-auth-library': '>=9.15.1 <12'
+      'undici': '>=5 <9'
+      'ws': '^8.21.0'
+      'zod': '^3.25 || ^4.0'
+    peerDependenciesMeta:
+      '@aws-sdk/credential-provider-node':
+        optional: true
+      '@smithy/hash-node':
+        optional: true
+      '@smithy/signature-v4':
+        optional: true
+      'google-auth-library':
+        optional: true
+      'undici':
+        optional: true
+      'ws':
+        optional: true
+      'zod':
+        optional: true
 
   '@fastify/ajv-compiler@4.0.9':
     resolution: {integrity: sha512-r7l+tGli5qCwRda9RUxpm97PweKFAQQtSNjqSPaArN6Jhz0iEm1K1Gd+e07WeccEqZtR3UpYS3sQ4kA4U0UBrQ==}
@@ -178,6 +214,9 @@ packages:
   process-warning@5.1.1:
     resolution: {integrity: sha512-oCkNVj4OKnKEcocVBcDfiIugN1/cE6rgfT3nCtzeqZPA8+rIxMaQ0xXzIkGP8Gj2qUaP1UR7uhJ1VD8lUCpzCg==}
 
+  qrcode-generator@2.0.4:
+    resolution: {integrity: sha512-mZSiP6RnbHl4xL2Ap5HfkjLnmxfKcPWpWe/c+5XxCuetEenqmNFf1FH/ftXPCtFG5/TDobjsjz6sSNL0Sr8Z9g==}
+
   quick-format-unescaped@4.0.4:
     resolution: {integrity: sha512-tYC1Q1hgyRuHgloV/YXs2w15unPVh8qfu/qCTfhTYamaw7fyhumKa2yGpdSo87vY32rIclj+4fWYQXUMs9EHvg==}
 
@@ -238,6 +277,8 @@ packages:
     engines: {node: '>=0.4'}
 
 snapshots:
+
+  openai@7.80.0: {}
 
   '@fastify/ajv-compiler@4.0.9':
     dependencies:
@@ -422,6 +463,8 @@ snapshots:
       xtend: 4.0.2
 
   process-warning@5.1.1: {}
+
+  qrcode-generator@2.0.4: {}
 
   quick-format-unescaped@4.0.4: {}
 

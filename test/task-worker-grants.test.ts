@@ -1,3 +1,4 @@
+import {channel} from '../src/integration.ts'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
@@ -109,7 +110,7 @@ if(process.env.PGDATABASE==='openskill_test') test('独立执行角色可领取�
     }
     await assert.rejects(verifyWorkerRole(asRole(worker),http))
     await assert.rejects(verifyWorkerRole(asRole(http),http))
-    const scope={channel:'public',app:'web',purpose:'learn'}
+    const scope={channel,app:'web',purpose:'learn'}
     const member={owner:{host:'web',subject:'u',owner_version:1},session:'private'}
     admin("INSERT INTO principal_link VALUES ('web','u',1,'principal',1);")
     const target={skill_id:'math',capability:'outline'}
