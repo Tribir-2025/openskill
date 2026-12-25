@@ -28,3 +28,19 @@ Python 宿主在 delivery 中显式传 resource_version=2，使用 /v2/resources
 个人会话使用 DataManager.execute("share", resource="skill", target=版本编号, reviewed=清单摘要, visibility="private")。仅 private 支持额外传入 member，邀请范围覆盖整个仓库。public 使用已配置的渠道和应用提审。收到 pending 后需等待独立审核。
 
 分享时可传 dry_run=True 只预检。资源为 skill 且操作为 pack 时可传 examples_file、examples_digest 和 example_id 选用一条 SkillHub 示例，可选 example_locale，详见 share.md。
+
+
+## 会话私存 v1
+
+宿主经用户发起的提炼操作，用 receive_creator 校验宿主提供的冻结工具目录和全部文件，宿主在自己的受信运行时执行工具。把审核过的摘要交给 pack_session 复用本地 pack。不要提供原文、身份、私有文件或题目。仅允许 session- 加 32 位十六进制标识，使用三段版本号。
+服务端在 trust.sessionWriters 单独登记应用，默认关闭。store_session 用 60 秒内的 session_private 专票绑定整个请求摘要，向 POST /v1/app/private-sessions 投递。必须有有效账号关联，不能代读、提审或共享。用同一包重试并核对回执，仅 clean 可视为扫描通过。公开分享仍须另行授权。
+
+### 资源目录 v1
+
+下载后先验证包及清单。在配置好签名与关联账号的受信宿主中调用 `await manager.skill_resources(manifest, "bank")` 和 `await manager.skill_resources(manifest, "scene")`，只使用清单里的 skill_id、version 和 package_digest。按 offset 和 limit 分页。目录经 MCP data.query 读取，返回空页时先核实授权及版本，禁止改用同名课程。演示按下文方法播放。
+
+Codex、OpenCode 等受信宿主使用已签名的 SkillPlus DataManager，调用 `await manager.execute("library", kind="bank", query="", offset=0, limit=20)`。演示使用 `kind="scene"`。结果只包含当前关联账号可见的版本，最多每页 20 项。按技能标识、名称、数据库名搜索。每次切换账号、版本、授权后重新查，勿持久缓存。题库需按具体任务重新绑定并按授权读取。演示用 `await manager.read_artifact(doc, epoch, sha)` 取声明帧，勿执行归档源码。目录不会扩大授权。
+
+演示审核登记可由受信宿主调用 `await manager.execute("artifact_identity")` 查询本人本代演示标识。此标识不是授权，不接受查询其他账号。审核条目可用 skill 固定技能标识、版本与包摘要。播放和分段读取均复核审核、权限与技能版本。
+
+资源管理 v1 由独立配置的 trust.workspaceWriters 应用调用 host_v1.workspace(client, signer, command)。仅本人关联的账号可管理私有内容。kind 取 bank 或 scene。action 为 list 时传 offset，read 时传 id、base，save 时增加 revision 和 resource，新建的 id 与 revision 为同一个 UUIDv4 且 base 为空值。archive 和 restore 不传 resource。编辑需提交当前版本 base，每次修改使用新 UUIDv4，超时复用原命令。resource 由 name 和 items 组成，题目含 stem、answer、explanation，演示步骤含 label、x、y、ms。扫描通过才可读，正式发布和执行还需另审。

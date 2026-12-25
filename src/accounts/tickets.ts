@@ -3,7 +3,7 @@ import {digest,requireThat} from '../db.ts'
 import {signIn} from './authorization.ts'
 import type {Auth,Request} from '../routes.ts'
 
-export type Trust = {issuers:Record<string,string>,verifiedReceivers?:string[],confirmationKey?:string}
+export type Trust = {issuers:Record<string,string>,verifiedReceivers?:string[],workspaceWriters?:string[],sessionWriters?:string[],confirmationKey?:string}
 type Claims = Record<string,unknown> & {iss:string,exp:number,iat:number}
 
 const invalid='请重新取得本次访问票据'
@@ -42,6 +42,12 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
   const receivers=trust.verifiedReceivers??[]
   requireThat(Array.isArray(receivers) && receivers.every(host=>issuers.has(host)),'请核对受信收件服务和验签公钥')
   const verified=new Set(receivers)
+  const apps=trust.workspaceWriters??[]
+  requireThat(Array.isArray(apps)&&apps.every(host=>issuers.has(host)),'请核对受信的资源管理应用')
+  const workspaceWriters=new Set(apps)
+  const writers=trust.sessionWriters??[]
+  requireThat(Array.isArray(writers) && writers.every(host=>issuers.has(host)),'请核对受信的会话私存应用')
+  const sessionWriters=new Set(writers)
   const confirmation=trust.confirmationKey ? publicKey(trust.confirmationKey):undefined
   if (confirmation) requireThat(![...issuers.values()].some(k=>k.equals(confirmation)),'购买确认须使用单独的公钥')
 
@@ -81,6 +87,18 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
       const c=claims(request)
       requireThat(c.kind!=='app_session',mismatch)
       return c.exp*1000
+    },
+    workspaceWriter(request) {
+      const c=claims(request)
+      requireThat(c.kind==='workspace_private' && workspaceWriters.has(c.iss) && !request.transport &&
+        c.exp-c.iat<=60 && c.digest===digest(request.body),mismatch)
+      return {owner:principal(c),expires_at:c.exp*1000}
+    },
+    sessionWriter(request) {
+      const c=claims(request)
+      requireThat(c.kind==='session_private' && sessionWriters.has(c.iss) && !request.transport &&
+        c.exp-c.iat<=60 && c.digest===digest(request.body),mismatch)
+      return {owner:principal(c),expires_at:c.exp*1000}
     },
     login(request) {
       const c=claims(request)

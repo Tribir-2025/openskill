@@ -2,6 +2,9 @@ import {randomBytes} from 'node:crypto'
 import {readFile,writeFile,link,unlink,stat} from 'node:fs/promises'
 import {isAbsolute,join} from 'node:path'
 import {digest,requireThat,type Pool} from './db.ts'
+import {resolve,visibleVersions} from './registry/version.ts'
+import {channel} from './integration.ts'
+import {RequestError} from './db.ts'
 import {identify,type Owner} from './accounts/identity.ts'
 import {resourceTransaction} from './datasets/access.ts'
 import {clamav} from './registry/scanner.ts'
@@ -9,7 +12,7 @@ import {containsSecret} from './registry/checks.ts'
 import settings from '../application.json' with {type:'json'}
 const invalid='请核对演示包、操作和版本'
 const denied='请重新确认演示权限'
-type Policy={folder:string,identities:Record<string,string>,approved:{author:string,doc:string,sha:string}[]}
+type Policy={folder:string,identities:Record<string,string>,approved:{author:string,doc:string,sha:string,title?:string,skill?:{skill_id:string,version:string,package_digest:string}}[]}
 type File={path:string,content:string,sha256:string}
 type Bundle={title:string,runtime:string,entry:string,license:string,origin:string,permissions:[],dependencies:[],files:File[]}
 type Command={action:string,op:string,doc:string,bundle?:Bundle,sha?:string,epoch?:number,scope?:string,reader?:string,ticket?:string,index?:number}
@@ -53,6 +56,55 @@ async function fetchObject(folder:string,sha:string){
  validateBundle(pack)
  return pack
 }
+
+function approvalMap(policy:Policy){
+ const rules=new Map<string,Policy['approved'][number]|null>()
+ for(const record of policy.approved){
+   const key=JSON.stringify([record.doc,record.sha,record.author])
+   rules.set(key,rules.has(key)?null:record)
+ }
+ return (doc:unknown,sha:unknown,author:unknown)=>rules.get(JSON.stringify([doc,sha,author]))
+}
+
+async function visibleBinding(db:import('./db.ts').Connection,principal:string,host:string,rule:Policy['approved'][number]){
+ if(!rule.skill)return {}
+ try{
+   const {manifest}=await resolve(db,{...rule.skill,app:host,channel,purpose:'learn'},principal)
+   return {skill_id:manifest.skill_id,skill_version:manifest.version,skill_name:manifest.name}
+ }catch(err){
+   if(err instanceof RequestError&&[403,404,409].includes(err.statusCode))return null
+   throw err
+ }
+}
+
+export async function listScenes(db:import('./db.ts').Connection,owner:Owner,principal:string,policy=config,
+ selection?:{skill_id:string,version:string,package_digest:string}){
+ const actor=digest([owner.host,owner.subject,owner.owner_version,principal])
+ if(!policy||!Object.values(policy.identities).includes(actor))return []
+ requireThat(isAbsolute(policy.folder)&&((await stat(policy.folder)).mode&0o077)===0,denied)
+ const {rows}=await db.query(`SELECT h.* FROM artifact_head_v1 h WHERE h.withdrawn=0 AND
+   (h.author=$1 OR EXISTS(SELECT 1 FROM artifact_acl_v1 a WHERE a.doc=h.doc AND a.reader=$1 AND a.scope='play'))
+   ORDER BY h.doc FOR SHARE`,[actor])
+ const items=[]
+ const rule=approvalMap(policy)
+ const ruleFor=(r:Record<string,unknown>)=>rule(r.doc,r.sha,r.author)
+ const ids=new Set(rows.flatMap(r=>ruleFor(r)?.skill?.skill_id?[ruleFor(r)!.skill!.skill_id]:[]))
+ const versions=await visibleVersions(db,{channel,app:owner.host,purpose:'learn'},principal,ids)
+ for(const row of rows){
+   const binding=ruleFor(row)
+   if(!binding||!pathName(binding.doc)||!hash(binding.sha))continue
+   const target=binding.skill
+   if(selection&&(!target||selection.skill_id!==target.skill_id||selection.version!==target.version||
+     selection.package_digest!==target.package_digest))continue
+   const m=target&&versions.get(target.skill_id)
+   if(target&&(!m||m.version!==target.version||m.package_digest!==target.package_digest))continue
+   const skill=m?{skill_id:m.skill_id,skill_version:m.version,skill_name:m.name}:{}
+   items.push({kind:'scene',name:label(binding.title)?binding.title:binding.doc,doc:binding.doc,epoch:Number(row.epoch),sha:binding.sha,
+     origin:row.author===actor?'private':'shared',state:'published',runtime:'scene-v1',...skill})
+ }
+ return items
+}
+
 async function store(folder:string,sha:string,body:Buffer){
  const temp=join(folder,randomBytes(24).toString('hex')+'.part')
  await writeFile(temp,body,{mode:0o600,flag:'wx',flush:true})
@@ -70,7 +122,8 @@ export async function artifact(pool:Pool,clock:()=>number,deadline:number,owner:
  requireThat(c.action==='artifact'&&fields!==undefined&&pathName(doc)&&
     only(c,['action','doc','op',...(fields?fields.split(','):[])].sort().join(',')),invalid,400)
  const intent=digest(c)
- const approved=(author:string,sha:string)=>policy.approved.some(p=>p.author===author&&p.doc===doc&&p.sha===sha)
+ const lookup=approvalMap(policy)
+ const approved=(author:string,sha:string)=>!!lookup(doc,sha,author)
  const who=async(db:import('./db.ts').Connection)=>{
    const actor=digest([owner.host,owner.subject,owner.owner_version,await identify(db,owner)])
    requireThat(Object.values(policy.identities).includes(actor),denied)
@@ -149,6 +202,8 @@ export async function artifact(pool:Pool,clock:()=>number,deadline:number,owner:
     const {rows}=await db.query('SELECT scope FROM artifact_acl_v1 WHERE doc=$1 AND reader=$2',[doc,actor])
     requireThat(rows.some(r=>scope==='describe'||scope===r.scope),denied)
   }
+  const rule=lookup(doc,sha,head.author)
+  requireThat(rule&&await visibleBinding(db,await identify(db,owner),owner.host,rule),denied)
   const b=await fetchObject(policy.folder,sha)
   if(op==='describe')return {doc,epoch,sha,title:b.title,license:b.license,runtime:b.runtime,origin:b.origin}
   requireThat(['source','play'].includes(scope),denied)

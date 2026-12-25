@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {digest} from '../src/db.ts'
-import {artifact,validateBundle} from '../src/artifacts.ts'
+import {artifact,validateBundle,listScenes} from '../src/artifacts.ts'
 import {database} from './database.ts'
 
 const make=(name:string)=>({title:name,license:'CC0-1.0',origin:'synthetic',runtime:'scene-v1',entry:'scene.json',
@@ -34,6 +34,10 @@ test('制品提交、切换、重放、撤权、撤回、恢复与播放用途�
  let now=1
  const send=(actor:string,op:string,values:object={},id=randomUUID())=>artifact(pool,()=>now,100000,user(actor),id,
    {action:'artifact',op,doc,...values},policy,async()=>({status:'clean',engine:'test'}))
+ const visible=async()=>{
+   const db=await pool.connect()
+   try{return await listScenes(db,user('b'),'q',policy)}finally{db.release()}
+ }
  const stage=await send('a','stage',{bundle})
  assert.equal(stage.sha,sha)
  await assert.rejects(send('b','promote',{epoch:0,sha}))
@@ -44,15 +48,26 @@ test('制品提交、切换、重放、撤权、撤回、恢复与播放用途�
  assert.equal(promote.epoch,1)
  await assert.rejects(send('b','describe'))
  await send('a','grant',{reader:'reader',scope:'play',epoch:1})
+ assert.equal((await visible())[0].sha,sha)
  const access=await send('b','play',{epoch:2})
  await assert.rejects(send('b','source',{epoch:2}))
  const read=()=>send('b','chunk',{epoch:2,ticket:access.ticket,index:0})
  assert.equal((await read()).content,bundle.files[0].content)
+ policy.approved.push({author,doc,sha})
+ assert.deepEqual(await visible(),[])
+ await assert.rejects(read())
+ policy.approved.pop()
+ Object.assign(policy.approved[0],{skill:{skill_id:'hidden',version:'1',package_digest:'f'.repeat(64)}})
+ assert.deepEqual(await visible(),[])
+ await assert.rejects(read())
+ await assert.rejects(send('b','play',{epoch:2}))
+ policy.approved=[{author,doc,sha}]
  await assert.rejects(send('a','chunk',{epoch:2,ticket:access.ticket,index:0}))
  now+=31000
  await assert.rejects(read())
  const ticket=(await send('b','play',{epoch:2})).ticket
  await send('a','revoke',{epoch:2,reader:'reader',scope:'play'})
+ assert.deepEqual(await visible(),[])
  await assert.rejects(send('b','chunk',{epoch:2,ticket,index:0}))
  await send('a','withdraw',{epoch:3})
  await assert.rejects(send('a','describe'))

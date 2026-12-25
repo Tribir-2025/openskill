@@ -10,7 +10,8 @@ import {transaction,type Pool,RequestError} from './db.ts'
 import {routes,type Router} from './routes.ts'
 import {service} from './service.ts'
 import {repositoryRoutes} from './accounts/repositories.ts'
-import {authorRoutes} from './accounts/authoring.ts'
+import {workspaceRoutes} from './workspace.ts'
+import {authorRoutes,sessionRoutes} from './accounts/authoring.ts'
 import {dataLibraryRoutes} from './accounts/data-library.ts'
 import {provider,signIn,type Accounts,type Settings} from './accounts/authorization.ts'
 import {scanWorker} from './registry/scanner.ts'
@@ -200,6 +201,8 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
   })
   routes(app as unknown as Router,api,auth,instructions(signIn),accountGuide,expiredGuide)
   repositoryRoutes(app as unknown as Router,pool,accounts,clock)
+  workspaceRoutes(app as unknown as Router,pool,auth,clock)
+  sessionRoutes(app as unknown as Router,pool,auth,clock)
   authorRoutes(app as unknown as Router,pool,accounts,clock)
   // 保留整卷题号、材料和独立详解。大请求只允许题库保存和逐条审核决定。
   app.addHook('onRoute',route=>{

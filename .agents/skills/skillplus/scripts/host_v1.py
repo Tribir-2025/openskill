@@ -224,11 +224,11 @@ class Client:
                 "Authorization": "Bearer " + token.get_secret_value(), "Accept-Encoding": "identity",
             }) as response:
                 # 一页至多 20 条单章节授权，按 512 字符标签的 JSON 转义上界预留。
-                limit = {"/mcp": 131072, "/v1/data/manage": 65536, "/v1/grants/list": 512 * 1024, "/v1/bindings": 64 * 1024}.get(path, 4096)
+                limit = {"/v1/app/workspace": 65536, "/mcp": 131072, "/v1/data/manage": 65536, "/v1/grants/list": 512 * 1024, "/v1/bindings": 64 * 1024}.get(path, 4096)
                 return await self._receive(response, limit)
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
-            if path == "/v1/data/manage":
+            if path in ("/v1/data/manage", "/v1/app/workspace"):
                 raise _data_error(self._error,code) from None
             elif code == 400 and path == "/v1/grants/list":
                 status = 409
@@ -366,6 +366,40 @@ def validate_reply(c, result):
             else:
                 validate_reply(c["items"][index],v)
         return
+    if action=="artifact_identity":
+        require(engine==action and set(result)=={"version","engine","actor"}
+                and re.fullmatch("[a-f0-9]{64}", result.get("actor","")))
+        return
+    if action=="library":
+        require(set(result)=={"engine","kind","version","offset","items","total"})
+        items=result.get("items")
+        require(engine=="library" and result.get("kind")==c["kind"] and result.get("offset")==c["offset"]
+                and type(result.get("total")) is int and result["total"]>=0
+                and isinstance(items,list) and len(items)==min(c["limit"],max(0,result["total"]-c["offset"])))
+        for row in items:
+            require(isinstance(row,dict) and row.get("kind")==c["kind"] and row.get("name"))
+            if "target" in c:
+                require(row.get("skill_id")==c["target"]["skill_id"] and row.get("skill_version")==c["target"]["version"])
+            keys={"kind","name","origin","state"}
+            if c["kind"]=="scene":
+                require(row.get("runtime")=="scene-v1" and row.get("origin") in ("private","shared")
+                        and row.get("state")=="published" and type(row.get("epoch")) is int and row["epoch"]>0)
+                keys.update(("doc","epoch","sha","runtime"))
+                if "skill_id" in row:
+                    keys.update(("skill_id","skill_version","skill_name"))
+            elif row.get("origin")=="skill":
+                require(row.get("state")=="published")
+                keys.update(("skill_id","skill_version","database_id","sha","data_version","count","formats"))
+                require(type(row.get("count")) is int and row["count"]>=0 and isinstance(row.get("formats"),list)
+                        and bool(row["count"])==bool(row["formats"]) and len(row["formats"])<=4 and all(v in ("choice-v1","short-answer-v1","written-v1","multi-blank-v1")
+                        for v in row["formats"]))
+            else:
+                require(row.get("origin")=="private" and row.get("state") in ("processing","stored"))
+                keys.add("data_version")
+            require(set(row)==keys and all(isinstance(row[k],str) and 0<len(row[k])<=512 for k in keys-{"epoch","count","formats"}))
+            if "sha" in row:
+                require(re.fullmatch("[a-f0-9]{64}",row["sha"]))
+        return
     if action=="query":
         if engine=="router":
             require(result.get("state")=="clarify")
@@ -437,7 +471,7 @@ class DataManager:
     async def execute(self, action, *, resource=None, reviewed=None, operation=None, **fields):
         if resource in ('dataset','skill') and action!='query':
             return await self._author(resource,action,reviewed,**fields)
-        if action not in ('query','create','inspect','update','grant','revoke','artifact','rollback') or resource not in (None,'document','dataset'):
+        if action not in ('artifact_identity','library','query','create','inspect','update','grant','revoke','artifact','rollback') or resource not in (None,'document','dataset'):
             raise ValueError("请核对资源和操作")
         if not all((self.app,self.channel,self.client,self.sign)):
             raise ValueError("请配置受信的 SkillPlus 宿主")
@@ -446,6 +480,17 @@ class DataManager:
             raise ValueError("首次写入前请保存操作号，超时或等待索引时使用同一操作号")
         req=prepare(self.app,self.channel,dict(action=action,**fields),operation,reviewed)
         return await manage_data(self.client,self.sign,req)
+
+    async def skill_resources(self, manifest, kind, *, offset=0, limit=20):
+        """使用已验证的下载清单，在服务端按包摘要锁定本版配套资源。"""
+        if not isinstance(manifest,dict) or kind not in ("bank","scene"):
+            raise ValueError("请核对下载清单与资源类型")
+        target={key:manifest.get(key) for key in ("skill_id","version","package_digest")}
+        if (not all(isinstance(v,str) and 0<len(v)<=512 for v in target.values())
+                or not re.fullmatch("[0-9a-f]{64}",target["package_digest"])
+                or type(offset) is not int or not 0<=offset<=100000 or type(limit) is not int or not 1<=limit<=20):
+            raise ValueError("请核对技能标识、版本、包摘要及页码")
+        return await self.query_tool(dict(action="library",kind=kind,query="",offset=offset,limit=limit,target=target))
 
     async def read_artifact(self, doc, epoch, sha, *, scope="play"):
         """返回经过核验的单个文件。播放器只消费受限的 JSON，源码保留为不可执行文本。"""
@@ -474,7 +519,7 @@ class DataManager:
     async def query_tool(self, command):
         """只读 MCP。令牌通过 HTTP 请求头提供，不进入工具参数、结果或终端输出。"""
         if (not self.sign or not self.app or not self.channel or not isinstance(self.client,Client)
-                or not isinstance(command,dict) or command.get("action") not in ("inspect","query")):
+                or not isinstance(command,dict) or command.get("action") not in ("inspect","query","library")):
             raise ValueError("请为只读数据工具配置受信的 SkillPlus 客户端")
         payload=prepare(self.app,self.channel,command)
         ticket=self.sign(payload)
@@ -588,3 +633,89 @@ class DataManager:
         if process.returncode:
             raise ValueError("请核对登录授权、原版本和内容摘要，更新前先检查原操作回执")
         return json.loads(out)
+
+
+def receive_creator(frozen, fetch):
+    """按冻结目录从宿主读取创作包。只核对字节，不安装或执行下载的代码。"""
+    files = frozen["files"]
+    if not files or content_digest(files) != frozen["package_digest"]:
+        raise ValueError("请核对工具目录摘要")
+    seen = set()
+    manifest = None
+    for item in files:
+        name = item["path"]
+        if name in seen or "\\" in name or set(name.split("/")) & {"", ".", ".."}:
+            raise ValueError("请核对工具文件名称")
+        seen.add(name)
+        data = fetch(name)
+        if sha256(data).hexdigest() != item["sha256"]:
+            raise ValueError("创作包内容已变更")
+        if name == "skill.json":
+            manifest = json.loads(data)
+    if not manifest or manifest.get("version") != frozen["version"] or manifest.get("id", manifest.get("skill_id")) != frozen["skill_id"]:
+        raise ValueError("请重新确认创作包和版本")
+    return manifest
+
+
+async def pack_session(summary):
+    """只传入已脱敏的教学方法。沿用 pack 校验，子进程不继承宿主凭据。"""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    if set(summary) - {"skill_id", "version", "name", "description", "materials", "steps",
+                       "database_notes", "output", "example", "recovery", "sources"}:
+        raise ValueError("请移除会话原文和额外字段")
+    source = dict(summary, source="session", publisher="self", category="business")
+    raw = _bytes(source)
+    if len(raw) > 65536:
+        raise ValueError("请精简技能正文")
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = root / "input.json"
+        path.write_bytes(raw)
+        script = Path(__file__).resolve().with_name("skillplus.ts")
+        proc = await asyncio.create_subprocess_exec(
+            "node", str(script), "pack", str(path), "--root", str(root), cwd=root,
+            env={k: os.environ[k] for k in ("PATH", "SystemRoot") if k in os.environ},
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 20)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode:
+            raise ValueError("请核对已脱敏的会话摘要、来源与正文长度")
+        file = json.loads(out)["draft"]
+        target = Path(file["path"]).resolve(strict=True)
+        if not target.is_relative_to(root) or target.name != "draft.json":
+            raise ValueError("请核对打包输出")
+        data = target.read_bytes()
+        if sha256(data).hexdigest() != file["sha256"]:
+            raise ValueError("请核对打包摘要")
+        return json.loads(data)
+
+
+async def store_session(client, signer, draft):
+    """只写本人私库。相同包重试时读回已有版本的扫描进度。"""
+    body = {"draft": draft}
+    token, _ = signer.sign({"kind": "session_private", "digest": content_digest(body)})
+    result = json.loads(await client._signed_post("/v1/app/private-sessions", body, token))
+    manifest = draft["manifest"]
+    if (not isinstance(result, dict) or result.get("visibility") != "private"
+            or result.get("scan") not in ("pending","checking","clean","error","infected")
+            or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", str(result.get("id")))
+            or not re.fullmatch(r"[0-9a-f]{64}", str(result.get("manifest_digest")))
+            or set(result) != {"id","visibility","scan","manifest_digest","skill_id","version","package_digest"}
+            or any(result.get(k) != manifest[k] for k in ("skill_id","version","package_digest"))
+            or sha256(draft["archive"].encode()).hexdigest() != result["package_digest"]):
+        raise ValueError("请核对私存回执")
+    return result
+
+
+async def workspace(client, signer, command):
+    """管理本人私有资源。相同版本重试须使用原命令。"""
+    token, _ = signer.sign({"kind": "workspace_private", "digest": content_digest(command)})
+    result = json.loads(await client._signed_post("/v1/app/workspace", command, token))
+    if not isinstance(result, dict):
+        raise ValueError("资源响应无效")
+    return result

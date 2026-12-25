@@ -1,3 +1,4 @@
+import {library} from './resource-library.ts'
 import {artifact} from './artifacts.ts'
 import {digest,requireThat,RequestError,type Pool} from './db.ts'
 import {channel} from './integration.ts'
@@ -143,6 +144,13 @@ export async function manage(pool:Pool,clock:()=>number,deadline:number|undefine
     input.capability===management && input.package_digest===digest(manifest) && /^[a-f0-9-]{36}$/.test(input.operation) &&
     c && input.input_ref===digest(c),invalid)
   const key=[owner.host,owner.subject]
+  if(c.action==='artifact_identity'){
+    requireThat(exact(c,'action'),invalid,400)
+    return gate(pool).run(key,'read',()=>resourceTransaction(pool,clock,deadline,async db=>({
+      version:1,engine:'artifact_identity',actor:digest([owner.host,owner.subject,owner.owner_version,await identify(db,owner)])
+    })))
+  }
+  if(c.action==='library')return gate(pool).run(key,'read',()=>library(pool,clock,deadline,owner,c))
   if(c.action==='artifact'){
     const lane=['revoke','withdraw'].includes(c.op)?'control':['describe','play','source','chunk'].includes(c.op)?'read':'write'
     return gate(pool).run(key,lane,async()=>({version:1,engine:'artifact',

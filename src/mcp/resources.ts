@@ -13,7 +13,7 @@ type Tool = {name:string,description:string,inputSchema:object,run:Handler}
 
 function tool(name:string,description:string,required:string[],run:Handler,optional:string[]=[]):Tool {
   const properties = Object.fromEntries([...required,...optional].map(field=>[field,
-    field==='command' ? {type:'object',required:['action'],properties:{action:{enum:['query','inspect']}}} :
+    field==='command' ? {type:'object',required:['action'],properties:{action:{enum:['query','inspect','library']}}} :
     field==='limit' ? {type:'integer',minimum:1,maximum:50} :
     field==='format' ? {type:'string',enum:['choice-v1','short-answer-v1','written-v1','multi-blank-v1']} :
     field==='action' ? {type:'string',enum:['read']} : {type:'string'}]))

@@ -23,6 +23,8 @@ type TaskTarget = Readonly<{action:'submit',input:TaskInput} | {action:'status'|
 export type Auth = {
   canManage?(request:Request):boolean
   deadline?(request:Request):number
+  workspaceWriter?(request:Request):{owner:Owner,expires_at:number}
+  sessionWriter?(request:Request):{owner:Owner,expires_at:number}
   login?(request:Request):{owner:Owner,session:string,expires_at:number}
   grants?(request:Request,input:GrantQuery):Promise<{owner:Owner,expires_at:number}>
   // 可信宿主核对签名、主体、原绑定、章节及限定题号，失败须拒绝。截止为 UTC 毫秒。
@@ -215,7 +217,7 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
     const input=structuredClone(request.body as TaskInput & {command?:{action?:string}})
     required(input,[...version,'operation','capability','input_ref'])
     requireThat(input.capability==='data.manage.v1','请核对数据管理协议',400)
-    requireThat(!request.transport || ['query','inspect'].includes(input.command?.action??''),'仅支持查询')
+    requireThat(!request.transport || ['query','inspect','library'].includes(input.command?.action??''),'仅支持查询')
     const member=await auth.member(request.transport??request,{action:'submit',input})
     return api.submit(member,input,member.expires_at)
   }

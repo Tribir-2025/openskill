@@ -1,7 +1,9 @@
 import {randomUUID} from 'node:crypto'
 import {digest,requireThat,transaction,type Connection,type Pool} from '../db.ts'
 import {authenticate,permit,type Accounts,type Actor} from './authorization.ts'
-import type {Router,Request} from '../routes.ts'
+import {identify} from './identity.ts'
+import {report} from '../registry/scanner.ts'
+import type {Router,Request,Auth} from '../routes.ts'
 import type {Manifest,Scope} from '../registry/version.ts'
 import {containsSecret} from '../registry/checks.ts'
 import {manifestBytes,validatePackage,validatePublic} from '../registry/validation.ts'
@@ -93,6 +95,41 @@ export async function savePrivateSkillRecord(db:Connection,user:Actor,body:unkno
     [user.id,m.skill_id,m.version])
   requireThat(saved?.manifest_digest===hash,'此版本已保存，修改内容请另存新版本',409)
   return {created:saved.id===id,skill:summary(saved)}
+}
+
+
+// 只允许在已确认关联的账号下新建私有业务版本。不给宿主个人库读权或提审权。
+export function sessionRoutes(app:Router,pool:Pool,auth:Auth,clock:()=>number) {
+  app.post('/v1/app/private-sessions',async request=>{
+    const access=auth.sessionWriter?.(request)
+    requireThat(access,'请确认应用的私存权限')
+    const body=request.body
+    fields(body,['draft'])
+    const draft=body.draft
+    fields(draft,['archive','manifest'])
+    const m=draft.manifest as Manifest
+    requireThat(m && m.publisher==='self' && m.category==='business' && /^session-[0-9a-f]{32}$/.test(m.skill_id)
+      && typeof m.version==='string' && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(m.version)
+      && m.version.split('.').every(n=>Number.isSafeInteger(Number(n)))
+      && [m.dependencies,m.capabilities,m.datasets].every(a=>Array.isArray(a)&&a.length===0),
+      '只接受本人新建的独立业务技能',400)
+    return transaction(pool,async db=>{
+      const owner=await identify(db,access.owner)
+      const user:Actor={id:owner,client:access.owner.host,role:'author',permissions:[],expires:access.expires_at}
+      const skill=await savePrivateSkill(db,user,{archive:draft.archive,manifest:{...m,publisher:owner}},clock())
+      const row=await mine(db,user,String(skill.id),'share')
+      const entry=checked(row)
+      const key=[owner,m.skill_id]
+      const profile=await db.query('SELECT * FROM repository_profile WHERE owner_id=$1 AND skill_id=$2 FOR SHARE',key)
+      const members=await db.query('SELECT principal_id FROM repository_member WHERE owner_id=$1 AND skill_id=$2 AND active=1',key)
+      requireThat(!members.rows.length && (!profile.rows.length||profile.rows[0].visibility==='private')
+        && row.client===user.client && !await isolated(db,entry),'请为此会话另建独立私库',409)
+      if(row.scan==='clean')requireThat(row.engine && row.scan_digest===report(row),'请重新检查文件',409)
+      requireThat(clock()<access.expires_at,'请更新本次投递授权',401)
+      return {id:row.id,scan:row.scan,visibility:'private',skill_id:entry.skill_id,version:entry.version,
+        package_digest:entry.package_digest,manifest_digest:row.manifest_digest}
+    })
+  })
 }
 
 export async function submit(db:Connection,user:Actor,id:string,input:unknown,clock:()=>number,preview=false) {

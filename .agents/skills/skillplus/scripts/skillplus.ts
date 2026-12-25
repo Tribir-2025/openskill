@@ -293,12 +293,12 @@ export async function run(args:string[],send:typeof fetch=fetch){
     check(file.isFile() && !file.isSymbolicLink() && file.size<=65536,'请核对输入文件')
     const data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await readFile(id)))
     const action=data?.action
-    check(['query','inspect','create','update','grant','revoke','rollback','artifact'].includes(action),'请核对操作')
+    check(['library','query','inspect','create','update','grant','revoke','rollback','artifact'].includes(action),'请核对操作')
     const canonical=(x:unknown)=>sha(JSON.stringify(x,(_,item)=>item && typeof item==='object'&&!Array.isArray(item)?
       Object.fromEntries(Object.keys(item).sort().map(k=>[k,item[k]])):item))
     const op=action==='artifact'?data.op:action
     if(action==='artifact')check(['stage','promote','rollback','withdraw','grant','revoke','describe','play','source','chunk'].includes(op),'请核对演示操作')
-    const write=!['query','inspect','play','source','chunk','describe'].includes(op)
+    const write=!['library','query','inspect','play','source','chunk','describe'].includes(op)
     const upload=action==='create'||action==='update'
     if(upload)check(label(data.title)&&typeof data.content==='string'&&data.content.trim()&&data.content.length<=400,'请核对文档')
     return {action,op,write,input_ref:canonical(data),bytes:file.size,reviewed:action==='create'?canonical([data.title,data.content]):canonical(data),
