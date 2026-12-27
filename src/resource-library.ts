@@ -3,7 +3,7 @@ import {listScenes} from './artifacts.ts'
 import {resourceTransaction} from './datasets/access.ts'
 import {requireThat,type Pool} from './db.ts'
 import {visibleVersions} from './registry/version.ts'
-import {channel} from './integration.ts'
+import {channel,datasetName} from './integration.ts'
 
 type Query={action:'library',kind:'bank'|'scene',offset:number,limit:number,query:string,target?:{skill_id:string,version:string,package_digest:string}}
 
@@ -21,7 +21,9 @@ export function library(pool:Pool,clock:()=>number,deadline:number,owner:Owner,c
   return resourceTransaction(pool,clock,deadline,async(db,now)=>{
     const principal=await identify(db,owner)
     const query=c.query.trim().toLowerCase()
-    const matches=(i:Record<string,unknown>)=>[i.name,i.skill_id,i.database_id,i.skill_name].some(v=>typeof v==='string'&&v.toLowerCase().includes(query))
+    const title=(i:Record<string,unknown>)=>i.origin==='skill' && i.kind==='bank'
+      ? datasetName(String(i.database_id),String(i.data_version)) : undefined
+    const matches=(i:Record<string,unknown>)=>[i.name,i.skill_id,i.database_id,i.skill_name,title(i)].some(v=>typeof v==='string'&&v.toLowerCase().includes(query))
     const items:Record<string,unknown>[]=[]
     if(c.kind==='scene'){
       items.push(...await listScenes(db,owner,principal,undefined,target))
@@ -100,7 +102,7 @@ export function library(pool:Pool,clock:()=>number,deadline:number,owner:Owner,c
           formats.push(String(g.format))
           count+=Number(g.amount)
         }
-        Object.assign(row,{count,formats:formats.sort()})
+        Object.assign(row,{name:title(row) ?? row.name,count,formats:formats.sort()})
       }
       const at=now()
       requireThat([...available.values()].every(g=>at<g.expires),'授权刚刚到期，请刷新资源目录',409)

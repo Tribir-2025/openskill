@@ -8,6 +8,7 @@ import {buildApp} from '../src/server.ts'
 import {digest} from '../src/db.ts'
 import {administration} from '../src/rights/administration.ts'
 import {guest} from '../src/accounts/authorization.ts'
+import appSettings from '../application.json' with {type:'json'}
 
 const start=1700000000000,week=168*3600000
 const scope={app:'web',channel:'public',purpose:'learn'}
@@ -51,6 +52,61 @@ async function setup(t:TestContext,open=true,login=true){
     params:{name,arguments:args}})).json().result
   return {api,admin,sqlite,grant,inspect,read,key,price,post,get,check,mcp,policy,time:(at:number)=>{now=at}}
 }
+
+test('签名应用用户可直接使用已审核免费章节，私有、限时、定价和撤销均独立校验',async t=>{
+  const {api,sqlite,grant,inspect,admin,price}=await setup(t)
+  const owner={host:'web',subject:'user',owner_version:1}
+  const query={channel:'public',purpose:'learn',task_id:'task',access:'application-v1' as const}
+  const list=()=>api.grants(owner,query)
+  assert.deepEqual((await list()).items,[])
+  sqlite.exec('DELETE FROM pricing')
+  const page=await list()
+  assert.equal('bank_name' in page.items[0],false)
+  const described=await api.grants(owner,{...query,access:'application-v2'})
+  assert.deepEqual(described.items,[{...page.items[0],bank_name:'分数 · 题库 1',question_count:2}])
+  const names=appSettings.integration.datasetNames as Record<string,Record<string,string>>
+  const original=names.bank
+  t.after(()=>{if(original) names.bank=original; else delete names.bank})
+  names.bank={'2':'另一个版本'}
+  const describe=()=>api.grants(owner,{...query,access:'application-v2'})
+  assert.deepEqual(await describe(),described)
+  names.bank['1']='分数比较和加法'
+  assert.deepEqual((await describe()).items,[{...page.items[0],bank_name:'分数比较和加法',question_count:2}])
+  assert.deepEqual(await list(),page)
+  names.bank['1']='无效\n名称'
+  assert.deepEqual(await describe(),described)
+  assert.deepEqual(page.items.map(r=>[r.grant_id,r.scopes,r.public_free]),[[grant!.grant_id,['chapter'],true]])
+  const {manifest_digest,...target}=inspect
+  const selection={...target,...grant!,action:'read'}
+  await assert.rejects(admin.link(owner,'app:v1:other',evidence))
+  const intent={task_id:'task',owner_version:1,operation:'apply',selections:[selection]}
+  const frozen=sqlite.prepare('SELECT * FROM frozen_grant').get()!
+  sqlite.exec('DELETE FROM frozen_grant')
+  await assert.rejects(api.accept(owner,{...intent,digest:digest(intent)}))
+  sqlite.prepare('INSERT INTO frozen_grant VALUES (?,?,?,?)').run(frozen.grant_id,frozen.grant_version,frozen.source_digest,frozen.scopes)
+  const {bindings:[binding]}=await api.accept(owner,{...intent,digest:digest(intent)})
+  const check=(scope:string)=>api.authorize(owner,{binding_id:binding.binding_id,action:'read',scope})
+  assert.equal((await check('chapter')).status,'available')
+  assert.equal((await check('private')).status,'denied')
+  await assert.rejects(api.get({...owner,subject:'another'},binding.binding_id))
+  await assert.rejects(api.get({...owner,owner_version:2},binding.binding_id))
+  const result=await api.read(owner,{binding_id:binding.binding_id,action:'read',scope:'chapter',operation:'first',limit:1},JSON.parse)
+  assert.equal(result.status,'available')
+  assert.equal(result.items[0].uid,'a')
+  await admin.price('teacher',{...price,revision:'p2'},evidence)
+  assert.deepEqual((await list()).items,[])
+  await assert.rejects(api.get(owner,binding.binding_id))
+  sqlite.exec("DELETE FROM pricing; INSERT INTO repository_gate VALUES('math','bank','after_7_days')")
+  assert.deepEqual((await list()).items,[])
+  await assert.rejects(api.get(owner,binding.binding_id))
+  sqlite.exec("DELETE FROM repository_gate; UPDATE repository_profile SET visibility='private' WHERE skill_id='math'")
+  assert.deepEqual((await list()).items,[])
+  await assert.rejects(api.get(owner,binding.binding_id))
+  sqlite.exec("UPDATE repository_profile SET visibility='public' WHERE skill_id='math'")
+  await api.revokeGrant(grant!.grant_id,1)
+  assert.deepEqual((await list()).items,[])
+  await assert.rejects(api.get(owner,binding.binding_id))
+})
 
 test('游客只能读取人工批准公开的版本和章节，不能继承私人邀请、伪造主体或写入',async t=>{
   const {admin,sqlite,policy,post,check,get,read,api}=await setup(t,false)

@@ -83,6 +83,9 @@ test('应用登录只恢复本人技能管理身份，不创建或改写个人�
   assert.deepEqual(profile,{id:digest(['openskill:app:v1','web','u']),session:payload.session,
     linked:false,permissions:['catalog:read','package:read'],expires_at:start+60000})
   assert.deepEqual((await request()).json(),profile)
+  const automatic=await request(ticket({...payload,association:'application-v1'}))
+  assert.deepEqual(automatic.json(),{...profile,association:'application-v1'})
+  assert.equal((await request(ticket({...payload,association:'another'}))).statusCode,403)
   assert.notEqual((await request(ticket({...payload,sub:'other'}))).json().id,profile.id)
   assert.equal((await request(headers,{role:'author'})).statusCode,400)
   for(const bad of [ticket({kind:'grants'}),ticket({...payload,role:'guest'}),ticket({...payload,session:''}),
@@ -94,6 +97,15 @@ test('应用登录只恢复本人技能管理身份，不创建或改写个人�
   const task={channel:'public',app:'web',purpose:'learn',skill_id:'math',version:'1',
     package_digest:digest('test'),operation:'submit',capability:'outline',input_ref:'ref'}
   const query={channel:'public',purpose:'learn',task_id:'task'}
+  const application={...query,access:'application-v1'}
+  const listGrants=(body:object)=>app.inject({method:'POST',url:'/v1/grants/list',payload:body,
+    headers:ticket({kind:'grants',digest:digest(application)})})
+  assert.deepEqual((await listGrants(application)).json(),{items:[],next_cursor:null})
+  assert.equal((await listGrants(query)).statusCode,403)
+  const described={...query,access:'application-v2'}
+  assert.equal((await listGrants(described)).statusCode,403)
+  assert.deepEqual((await app.inject({method:'POST',url:'/v1/grants/list',payload:described,
+    headers:ticket({kind:'grants',digest:digest(described)})})).json(),{items:[],next_cursor:null})
   for(const [url,body] of [['/v1/grants/list',query],['/v1/tasks',task]] as const){
     const refused=await app.inject({method:'POST',url,headers,payload:body})
     assert.equal(refused.statusCode,403)
@@ -115,6 +127,8 @@ test('应用登录只恢复本人技能管理身份，不创建或改写个人�
   sqlite.exec('UPDATE principal_link SET active=0')
   assert.equal((await request()).json().linked,false)
   assert.equal(sqlite.prepare('SELECT active FROM principal_link').get()?.active,0)
+  assert.deepEqual((await request(ticket({...payload,association:'application-v1'}))).json(),profile)
+  assert.equal((await listGrants(application)).statusCode,401)
   now+=60000
   assert.equal((await request()).statusCode,401)
 })

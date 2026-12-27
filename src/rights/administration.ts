@@ -24,7 +24,7 @@ function integer(value:number) {
 export async function linkInTransaction(db:Connection,owner:Owner,principal:string,e:Evidence,active:boolean) {
   proof(e)
   const {host,subject,owner_version}=owner
-  requireThat([host,subject,principal].every(label) && !/^guest(?:-policy)?:/.test(principal) && integer(owner_version),'请核对应用、主体和账号代次')
+  requireThat([host,subject,principal].every(label) && !/^(?:guest(?:-policy)?|app:v1):/.test(principal) && integer(owner_version),'请核对应用、主体和账号代次')
   if (active) await db.query('INSERT INTO principal_link VALUES($1,$2,$3,$4,1) ON CONFLICT DO NOTHING',
     [host,subject,owner_version,principal])
   const {rows:[row]}=await db.query('SELECT * FROM principal_link WHERE host=$1 AND subject=$2 FOR UPDATE',[host,subject])

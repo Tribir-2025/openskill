@@ -25,7 +25,7 @@ export type Auth = {
   deadline?(request:Request):number
   workspaceWriter?(request:Request):{owner:Owner,expires_at:number}
   sessionWriter?(request:Request):{owner:Owner,expires_at:number}
-  login?(request:Request):{owner:Owner,session:string,expires_at:number}
+  login?(request:Request):{owner:Owner,session:string,expires_at:number,association?:'application-v1'}
   grants?(request:Request,input:GrantQuery):Promise<{owner:Owner,expires_at:number}>
   // 可信宿主核对签名、主体、原绑定、章节及限定题号，失败须拒绝。截止为 UTC 毫秒。
   resource?(request:Request,target:ResourceTarget):Promise<{owner:Owner,expires_at:number,verifiedDelivery?:boolean}>
@@ -81,7 +81,8 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
   app.post('/v1/grants/list',async request => {
     const input=request.body as GrantQuery
     required(input,['task_id','channel','purpose'])
-    requireThat(Object.keys(input).every(k=>['task_id','channel','purpose','cursor'].includes(k)),
+    requireThat((input.access===undefined || input.access==='application-v1' || input.access==='application-v2') &&
+      Object.keys(input).every(k=>['task_id','channel','purpose','cursor','access'].includes(k)),
       '请核对查询范围',400)
     requireThat(auth.grants,'请核对应用签名配置')
     const {owner,expires_at}=await auth.grants(request,input)
