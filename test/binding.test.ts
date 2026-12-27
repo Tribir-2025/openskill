@@ -1,4 +1,4 @@
-import {proofIssuer} from '../src/integration.ts'
+import {channel,proofIssuer} from '../src/integration.ts'
 import {sample} from './standalone.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -205,10 +205,10 @@ test('资源目录仅聚合冻结范围内的结构题，撤权后立即消失',
   const {pool,sqlite}=database()
   t.after(()=>sqlite.close())
   const api=service(pool,()=>100000)
-  await api.publish(approval,manifest,archive)
+  await api.publish({...approval,channel},manifest,archive)
   const source=digest('source')
   sqlite.exec(`INSERT INTO principal_link VALUES ('web','u',2,'person',1);
-    INSERT INTO dataset_grant VALUES ('g','person','web','math','1','bank','v1',4,'learn','learn1','read',900000,NULL,0,'u',2,'public');
+    INSERT INTO dataset_grant VALUES ('g','person','web','math','1','bank','v1',4,'learn','learn1','read',900000,NULL,0,'u',2,'${channel}');
     INSERT INTO hosted_dataset VALUES('bank','v1','owner','${source}',2,0);
     INSERT INTO frozen_grant VALUES('g',4,'${source}','["one"]');`)
   for(const key of ['one','two']){
