@@ -41,6 +41,8 @@ type Choice={
   format:'choice-v1',type:'single_choice'|'multiple_choice',difficulty:'easy'|'medium'|'hard',
   topic_path:string[],options:{id:string,text:string}[],correct_ids:string[],
   origin_sha256:string,locator:string,authority_digest:string
+  explanation?:string
+  answer_explanation?:{status:'ready',version:1,original_answer:string,original_explanation:string,markdown:string}
 }
 type Data={database_id:string,data_version:string,author:string,records:{uid:string,scope:string,content:string,question?:Choice}[]}
 
@@ -58,8 +60,16 @@ function recordText(input:unknown,max=512,preserve=true) {
     !/(?:答案|正确选项)[(【\[]?[a-z]/iu.test(text),'请核对原件，移除残缺内容、私有路径、题前答案与解析')
   return value
 }
-function choice(raw:unknown):Choice {
-  record(raw,['format','type','difficulty','topic_path','options','correct_ids','origin_sha256','locator','authority_digest'])
+function explanationText(input:unknown):string {
+  check(typeof input==='string' && input.length<=65536,'请核对原解析和独立详解')
+  // 仅展开换行检查隐私与占位文字，写入时逐字保留原文和 Markdown。
+  clean(input.replace(/\r?\n/g,' '),65536)
+  check(!/(?:待补充|暂无详细解析|占位(?!物补|子|数|符(?:顶替|表示|指代))|已截断|\[truncated\])/iu.test(normal(input)),
+    '请补全原解析和独立详解')
+  return input
+}
+function choice(raw:unknown,stem:string):Choice {
+  record(raw,['format','type','difficulty','topic_path','options','correct_ids','origin_sha256','locator','authority_digest','explanation','answer_explanation'])
   const {format,type,difficulty,topic_path,options,correct_ids,origin_sha256,authority_digest}=raw
   check(format==='choice-v1' && (type==='single_choice'||type==='multiple_choice') &&
     (difficulty==='easy'||difficulty==='medium'||difficulty==='hard') &&
@@ -80,8 +90,20 @@ function choice(raw:unknown):Choice {
   check(Array.isArray(correct_ids) && new Set(correct_ids).size===correct_ids.length &&
     (type==='single_choice'?correct_ids.length===1:correct_ids.length>=2) &&
     correct_ids.every(id=>entries.some(o=>o.id===id)),'请核对权威答案，单选须有一个答案，多选须有至少两个不同答案')
-  return {format,type,difficulty,topic_path:topic_path.map(part=>recordText(part)),options:entries,
+  const item:Choice={format,type,difficulty,topic_path:topic_path.map(part=>recordText(part)),options:entries,
     correct_ids:[...correct_ids],origin_sha256,locator,authority_digest}
+  if(!Object.hasOwn(raw,'explanation') && !Object.hasOwn(raw,'answer_explanation'))return item
+  const explanation=explanationText(raw.explanation),detail=raw.answer_explanation
+  record(detail,['status','version','original_answer','original_explanation','markdown'])
+  const answer=type==='single_choice'?correct_ids[0]+'. '+entries.find(o=>o.id===correct_ids[0])!.text:correct_ids.join('')
+  check(detail.status==='ready' && detail.version===1 && detail.original_answer===answer &&
+    detail.original_explanation===explanation,'请核对权威答案与原解析')
+  const markdown=explanationText(detail.markdown)
+  const visible=normal([stem,...item.topic_path,...entries.map(o=>o.text)].join('\n'))
+  check(![answer,explanation].some(s=>normal(s)===normal(markdown)) &&
+    ![explanation,markdown].some(s=>visible.includes(normal(s))),'详解应独立编写，题面不得包含解析')
+  return {...item,explanation,answer_explanation:{status:'ready',version:1,original_answer:answer,
+    original_explanation:explanation,markdown}}
 }
 function database(raw:unknown,author:string):Data {
   record(raw,['database_id','data_version','records'])
@@ -90,9 +112,10 @@ function database(raw:unknown,author:string):Data {
   const ids=new Set<string>()
   const records=raw.records.map(r=>{
     record(r,['uid','scope','content','question'])
-    const question=Object.hasOwn(r,'question')?choice(r.question):undefined
-    const scope=recordText(r.scope,512,!!question)
-    const content=recordText(r.content,8192,!!question)
+    const structured=Object.hasOwn(r,'question')
+    const content=recordText(r.content,8192,structured)
+    const question=structured?choice(r.question,content):undefined
+    const scope=recordText(r.scope,512,structured)
     const uid=r.uid===undefined
       ?digest(question?[database_id,question.origin_sha256,question.locator]:[database_id,scope,content])
       :recordText(r.uid,512,!!question)

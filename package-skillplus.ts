@@ -51,7 +51,7 @@ if(args.length){
     throw Error('工作目录的 ZIP 或摘要与当前技能不一致')
   // ZIP 与源码逐字节一致后，再用同版客户端调用已注册的服务处理器。
   execFileSync(process.execPath,['--test','test/skillplus-contract.test.ts','test/catalog.test.ts',
-    'test/binding.test.ts','test/assist.test.ts','test/delegated-authoring.test.ts','test/delegated-cli.test.ts'],{cwd:root,stdio:'inherit'})
+    'test/binding.test.ts','test/assist.test.ts','test/delegated-authoring.test.ts','test/delegated-cli.test.ts','test/share.test.ts'],{cwd:root,stdio:'inherit'})
   verifyHead()
   console.log('SkillPlus 契约与发布包核对通过',commit,sha256)
   process.exit(0)
