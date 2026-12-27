@@ -3,7 +3,7 @@ import {digest,requireThat} from '../db.ts'
 
 export type Settings={issuer:string,audience:string,clientId:string,agentClients:string[],reviewClient:string,mfa:string}
 export type Accounts={config:Settings,resolve(token:string):Promise<unknown>}
-export type Actor={id:string,client:string,role:'guest'|'author'|'reviewer',permissions:string[],expires:number}
+export type Actor={id:string,client:string,role:'guest'|'author'|'reviewer'|'admin',permissions:string[],expires:number}
 export const signIn='游客可以免费查找、下载和安装公开技能。请注册或登录 OpenSkill 后再试。'
 const denied='登录已过期或授权无效，请注册或登录 OpenSkill 后再试。'
 const limited='请核对本次授权范围'
@@ -74,13 +74,15 @@ export async function authenticate(header:string|string[]|undefined,accounts:Acc
   const {client,subject,expires,issued,acr,auth_time,scope:grants,now}=await verifiedAccess(accounts,token,clock)
   requireThat(client===reviewClient || agentClients.includes(client),denied,401)
   const staff=client===reviewClient
-  if(staff)requireThat(acr===mfa && typeof auth_time==='number' && Number.isSafeInteger(auth_time) &&
-    auth_time<=issued && auth_time>now-300,'请管理员通过多因素验证后重新打开审核页')
   const scope=new Set(grants.split(' '))
+  const admin=!staff && scope.has('authoring:delegate')
+  if(staff || admin)requireThat(acr===mfa && typeof auth_time==='number' && Number.isSafeInteger(auth_time) &&
+    auth_time<=issued && auth_time>now-300,'请管理员通过多因素验证后重试')
   const allowed=staff?['review:decide']:['library:read','library:write','publication:submit','dataset:read','dataset:write','dataset:submit']
-  return {id:identity(issuer,subject),role:staff?'reviewer':'author',client,
+  if(admin)allowed.push('authoring:delegate')
+  return {id:identity(issuer,subject),role:staff?'reviewer':admin?'admin':'author',client,
     permissions:[...basic,...allowed.filter(p=>scope.has(p))],
-    expires:1000*Math.min(expires,staff?Number(auth_time)+300:expires)}
+    expires:1000*Math.min(expires,staff || admin?Number(auth_time)+300:expires)}
 }
 
 export function permit(actor:Actor,permission:string,clock:()=>number) {

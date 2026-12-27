@@ -62,6 +62,8 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
     if(!loginUrl)return reason+' 本站尚未开放注册或登录，请联系管理员开通。游客仍可免费查找、下载和安装公开技能。'
     const start=reason+' 登录网址 '+loginUrl+' 。新用户选择“注册”并完成验证，已有账号直接登录。若页面提供“使用第三方账号登录”，也可以选择该入口完成授权。'
     const end='请勿在对话中发送验证码、密码或令牌。'
+    if(path.startsWith('/v1/admin/owners/'))
+      return start+'请用有代办权限的账号在 SkillPlus 完成多因素验证。'+end
     if(path.startsWith('/v1/admin/'))
       return start+'仅管理员可审核。请返回审核端，用管理员账号完成多因素验证。'+end
     if(path.startsWith('/v1/trials/'))
@@ -123,6 +125,8 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
       await db.query(`EXPLAIN INSERT INTO dataset_head(owner_id,database_id,private_id)
         SELECT owner_id,database_id,private_id FROM dataset_head WHERE FALSE
         ON CONFLICT(owner_id,database_id) DO UPDATE SET private_id=excluded.private_id`)
+      await db.query('EXPLAIN SELECT principal_id FROM authoring_admin WHERE active=1 FOR SHARE')
+      await db.query('EXPLAIN INSERT INTO delegated_action SELECT * FROM delegated_action WHERE FALSE')
       await db.query('EXPLAIN INSERT INTO dataset_append_part SELECT * FROM dataset_append_part WHERE FALSE')
       await db.query('EXPLAIN DELETE FROM dataset_append_part WHERE FALSE')
       await db.query('EXPLAIN INSERT INTO dataset_append_receipt SELECT * FROM dataset_append_receipt WHERE FALSE')
@@ -206,7 +210,7 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
   authorRoutes(app as unknown as Router,pool,accounts,clock)
   // 保留整卷题号、材料和独立详解。大请求只允许题库保存和逐条审核决定。
   app.addHook('onRoute',route=>{
-    if(route.method==='POST' && route.url==='/v1/me/datasets')route.bodyLimit=2*1024*1024
+    if(route.method==='POST' && ['/v1/me/datasets','/v1/admin/owners/:owner/datasets'].includes(route.url))route.bodyLimit=2*1024*1024
     if(route.method==='POST' && route.url==='/v1/admin/dataset-reviews/:id/decision')route.bodyLimit=32*1024*1024
   })
   dataLibraryRoutes(app as unknown as Router,pool,accounts,clock)

@@ -252,11 +252,13 @@ export async function run(args:string[],send:typeof fetch=fetch){
     private:{type:'boolean'},public:{type:'boolean'},member:{type:'string'},'dry-run':{type:'boolean'},
     'examples-file':{type:'string'},'examples-digest':{type:'string'},'example-id':{type:'string'},'example-locale':{type:'string'},
     base:{type:'string'},'base-digest':{type:'string'},'base-file':{type:'string'},
-    datasets:{type:'boolean'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
+    datasets:{type:'boolean'},admin:{type:'boolean'},owner:{type:'string'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
     limit:{type:'string',default:'20'},channel:{type:'string',default:'public'},
     app:{type:'string',default:'web'},purpose:{type:'string',default:'learn'}
   }})
   const [cmd,id]=positionals
+  check(!v.admin || cmd==='login','仅登录时可以请求管理员授权')
+  check(v.owner===undefined || (['mine','reuse','save','data-mine','data-reuse','data-save','data-append','data-cancel'].includes(cmd) && /^[a-f0-9]{64}$/.test(v.owner) && v.profile),'请核对作者标识和个人会话')
   check(!(v.private && v.public),'--private 和 --public 只能选择一个')
   const visibility=v.private?'private':v.public?'public':undefined
   check(!visibility||cmd==='share','仅分享时选择仓库可见性')
@@ -334,13 +336,13 @@ export async function run(args:string[],send:typeof fetch=fetch){
       if(!process.stdin.isTTY || !process.stderr.isTTY || !process.stdout.isTTY){
         check(/^https:\/\/[a-z0-9.:[\]-]+$/.test(origin),'请核对登录服务域名')
         throw new AccountError('请打开 '+origin+'/login 查看是否已开放注册或登录。如未开放，请联系管理员，你仍可下载公开技能。已开放时，为避免验证码被记录，请在本人的个人终端进入 SkillPlus 目录，运行\n'+
-          'node scripts/skillplus.ts login --origin '+origin+(v.datasets?' --datasets':'')+
+          'node scripts/skillplus.ts login --origin '+origin+(v.datasets?' --datasets':'')+(v.admin?' --admin':'')+
           '\n在浏览器核对设备码和授权范围。完成后在本人终端按本次登录结果带 --profile 重试，或在同一可信 Agent 中选择本次个人会话再重试。请勿在对话中发送验证码、密码或令牌。')
       }
-      return login(origin,send,text=>console.error(text),v.datasets)
+      return login(origin,send,text=>console.error(text),v.datasets,v.admin)
     }
     if(cmd==='logout')return logout(origin,v.profile)
-    const account=await openSession(origin,send,v.profile,cmd.startsWith('data-'))
+    const account=await openSession(origin,send,v.profile,cmd.startsWith('data-'),v.owner)
     if(cmd==='account')return account.account()
     if(cmd==='shared')return account.shared(v.cursor)
     if(cmd==='shared-reuse')return account.sharedVersion(id)

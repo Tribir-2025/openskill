@@ -182,6 +182,17 @@ CREATE TABLE IF NOT EXISTS verified_publisher (
   publisher TEXT PRIMARY KEY, principal_id TEXT NOT NULL, platform INTEGER NOT NULL CHECK(platform IN (0,1)),
   active INTEGER NOT NULL CHECK(active IN (0,1)), lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
 );
+-- 代办和审核分别登记。代办权限由部署方授予，应用只可追加操作记录。
+CREATE TABLE IF NOT EXISTS authoring_admin (
+  principal_id TEXT PRIMARY KEY, active INTEGER NOT NULL CHECK(active IN (0,1)),
+  lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
+);
+CREATE TABLE IF NOT EXISTS delegated_action (
+  id TEXT PRIMARY KEY, operator_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+  client TEXT NOT NULL, action TEXT NOT NULL, private_id TEXT, acted_at BIGINT NOT NULL,
+  CHECK(operator_id<>owner_id)
+);
+CREATE INDEX IF NOT EXISTS delegated_action_review ON delegated_action(private_id,operator_id,action);
 CREATE TABLE IF NOT EXISTS review_admin (
   principal_id TEXT PRIMARY KEY, active INTEGER NOT NULL CHECK(active IN (0,1)),
   lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)

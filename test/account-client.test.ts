@@ -397,8 +397,9 @@ test('个人 CLI 经文件摘要和仓库基线确认后才修改团队，目标
   const home=await privateHome(t)
   const {send,close,pool}=fixture()
   t.after(close)
-  const before=process.env.HOME
-  process.env.HOME=home
+  const variable=process.platform==='win32'?'USERPROFILE':'HOME'
+  const before=process.env[variable]
+  process.env[variable]=home
   try{
     const {mkdir}=await import('node:fs/promises')
     const dir=join(home,'.skillplus')
@@ -454,7 +455,7 @@ test('个人 CLI 经文件摘要和仓库基线确认后才修改团队，目标
     await assert.rejects(run(invite,send))
     await assert.rejects(run([...input,digest(body)],send))
   }finally{
-    if(before===undefined)delete process.env.HOME
-    else process.env.HOME=before
+    if(before===undefined)delete process.env[variable]
+    else process.env[variable]=before
   }
 })

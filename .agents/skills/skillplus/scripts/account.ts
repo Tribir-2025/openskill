@@ -10,7 +10,7 @@ export class AccountError extends Error {}
 type Access={origin:string,access_token:string}
 type Mine={id:string,scan:string,manifest_digest:string}
 type Draft={manifest:Record<string,unknown>,archive:string}
-type Profile={id:string,role:'guest'|'author',permissions:string[]}
+type Profile={id:string,role:'guest'|'author'|'admin',permissions:string[]}
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex')
 const fresh=()=>randomBytes(32).toString('base64url')
 const id=(s:string)=>/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(s)
@@ -48,12 +48,13 @@ async function json(send:typeof fetch,path:string,options:RequestInit={},limit=5
 }
 
 // 每个宿主用户各建一个实例，未登录时不使用共享缓存，也不向公开目录附送身份。
-export function session(origin:string,send:typeof fetch=fetch,credentials?:Access) {
-  return createSession(origin,send,credentials,false)
+export function session(origin:string,send:typeof fetch=fetch,credentials?:Access,owner?:string) {
+  return createSession(origin,send,credentials,false,owner)
 }
 
-function createSession(origin:string,send:typeof fetch,credentials:Access|undefined,personal:boolean) {
+function createSession(origin:string,send:typeof fetch,credentials:Access|undefined,personal:boolean,owner?:string) {
   check(url(origin).origin===origin)
+  check(owner===undefined || (/^[a-f0-9]{64}$/.test(owner) && credentials),'请核对作者标识及个人会话')
   if(credentials)check(credentials.origin===origin && typeof credentials.access_token==='string' &&
     /^[a-zA-Z0-9._~+/-]+=*$/.test(credentials.access_token) && credentials.access_token.length<=8185,
     '登录凭据与当前服务不一致，请在正确的服务上重新登录')
@@ -61,6 +62,20 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
   function signedIn(datasets=false) {check(credentials,guide(origin,datasets))}
   const datasetHelp='若要授权数据库，请向 Agent 发送“登录 OpenSkill 并授权数据库”，或在个人终端使用 login --datasets，随后用新会话的 --profile 重试。'
   async function request(path:string,body?:object,datasets=path.startsWith('/me/dataset')){
+    const originalPath=path
+    if(owner && path.startsWith('/me/')){
+      const target=path.split('?')[0]
+      const append=/^\/me\/datasets\/[a-f0-9-]+\/append$/.test(target)
+      check(append ? ['part','status','commit','cancel'].includes(String((body as {action?:string})?.action))
+        : /^\/me\/(datasets|skills)$/.test(target) || (!body && /^\/me\/(datasets|skills)\/[a-f0-9-]+$/.test(target)),
+        '代办仅支持私库读取、保存和增量追加')
+      const current=await allow('authoring:delegate')
+      check(current.role==='admin' && current.id!==owner,'请核对代办权限及目标作者')
+      const resource=path.startsWith('/me/datasets')?'dataset':'library'
+      const required=resource+(body?':write':':read')
+      check(current.permissions.includes(required),'请核对本次授权范围 '+required)
+      path='/admin/owners/'+owner+path.slice(3)
+    }
     const trial=path==='/trials/inspect'||path==='/trials/read'
     if(trial)check(personal&&!credentials,'请在个人终端使用游客试读命令，不要附带登录会话。')
     else if(path!=='/account')signedIn(datasets)
@@ -68,7 +83,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     if(!credentials&&!guest)guest=await storedGuest(origin)
     const authorization=credentials?'Bearer '+credentials.access_token:'Guest '+guest
     // 整卷读回另含审核历史。其他接口保持原响应上限。
-    const fullDataset=!body && path.startsWith('/me/datasets/') && id(path.slice('/me/datasets/'.length))
+    const fullDataset=!body && originalPath.startsWith('/me/datasets/') && id(originalPath.slice('/me/datasets/'.length))
     const {data,status}=await json(send,origin+'/v1'+path,{method:body?'POST':'GET',headers:{authorization,
       ...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})},fullDataset?33*1024*1024:undefined)
     if(fullDataset && status===200){
@@ -88,12 +103,13 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     }
     if(trial && (status===404 || status===409))
       throw new AccountError('请刷新公开技能版本，核对试读范围和原查询参数。')
+    if(status===401 && owner)throw new AccountError('请在本人终端重新使用 login --admin 完成多因素验证，题库操作需加 --datasets。')
     if(status===401)throw new AccountError(data.login_url===origin+'/login'?guide(origin,datasets):unavailable)
-    if(status===403 && !body && path.startsWith('/me/datasets'))
+    if(status===403 && !body && originalPath.startsWith('/me/datasets'))
       throw new AccountError('请核对当前会话的 dataset:read 权限。'+datasetHelp)
     if(status===403)throw new AccountError('请核对当前作者、技能归属和本次操作的授权范围')
     if(status===404)throw new AccountError('请从当前账号的私库选择已有版本')
-    if(status===413 && path==='/me/datasets')throw new AccountError('请核对数据大小，整卷结构化题目上限 2 MiB，其他数据上限 256 KiB。')
+    if(status===413 && originalPath==='/me/datasets')throw new AccountError('请核对数据大小，整卷结构化题目上限 2 MiB，其他数据上限 256 KiB。')
     if(status===409)throw new AccountError('请核对版本、扫描结果和审核进度，再用原操作重试')
     check(status===200)
     check(!containsSecret(data) && (!guest || !JSON.stringify(data).includes(guest)),'回复可能含有凭据，已停止展示。请联系管理员核对该记录。')
@@ -101,7 +117,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
   }
   async function account(datasets=false):Promise<Profile> {
     const user=await request('/account',undefined,datasets)
-    check(user.role===(guest?'guest':'author') && /^[a-f0-9]{64}$/.test(user.id) &&
+    check((guest?user.role==='guest':user.role==='author'||user.role==='admin') && /^[a-f0-9]{64}$/.test(user.id) &&
       Array.isArray(user.permissions) && user.permissions.every((s:unknown)=>typeof s==='string'))
     if(guest)check(user.id===sha(JSON.stringify(['openskill:guest:v1',guest])))
     return {id:user.id,role:user.role,permissions:user.permissions}
@@ -183,7 +199,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       check(user.permissions.includes('dataset:read') && id(base) && /^[a-f0-9]{64}$/.test(base_digest),
         '请核对数据库读写权限、原私有版本编号和来源摘要')
       const input=delta as Record<string,unknown>
-      check(input && Object.keys(input).length===4 && input.author===user.id &&
+      check(input && Object.keys(input).length===4 && input.author===(owner??user.id) &&
         typeof input.database_id==='string' && typeof input.data_version==='string' &&
         Array.isArray(input.records) && input.records.length>0 && !containsSecret(input),
         '请核对增量文件的作者、库名、版本和内容')
@@ -222,7 +238,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     },
     async saveData(data:unknown){
       const user=await allow('dataset:write')
-      check(data && typeof data==='object' && (data as {author:string}).author===user.id,
+      check(data && typeof data==='object' && (data as {author:string}).author===(owner??user.id),
         '请先核对当前登录账号和数据作者。')
       return request('/me/datasets',data)
     },
@@ -279,7 +295,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
 }
 
 export async function deviceLogin(origin:string,send:typeof fetch,display:(text:string)=>void,
-  wait:(ms:number)=>Promise<void>=sleep,datasets=false):Promise<Access> {
+  wait:(ms:number)=>Promise<void>=sleep,datasets=false,admin=false):Promise<Access> {
   check(url(origin).origin===origin)
   const settings=await json(send,origin+'/v1/account/login')
   check(settings.status!==503,unavailable)
@@ -288,7 +304,8 @@ export async function deviceLogin(origin:string,send:typeof fetch,display:(text:
     typeof client_id==='string' && /^[a-zA-Z0-9_.-]{1,128}$/.test(client_id),'请管理员核对登录服务与设备授权配置')
   const post=(endpoint:string,params:Record<string,string>)=>json(send,issuer+'/protocol/openid-connect/'+endpoint,
     {method:'POST',body:new URLSearchParams({client_id,...params})})
-  const scope='library:read library:write publication:submit'+(datasets?' dataset:read dataset:write dataset:submit':'')
+  const scope='library:read library:write'+(admin?' authoring:delegate':' publication:submit')+
+    (datasets?' dataset:read dataset:write'+(admin?'':' dataset:submit'):'')
   const result=await post('auth/device',{scope})
   const {user_code,verification_uri,device_code,expires_in,interval=5}=result.data
   check(result.status===200 && typeof verification_uri==='string' &&
@@ -297,7 +314,8 @@ export async function deviceLogin(origin:string,send:typeof fetch,display:(text:
     Number.isSafeInteger(interval) && interval>0 && Number.isSafeInteger(expires_in) && expires_in>0,
     '请核对设备授权地址和验证码')
   display('请打开 '+verification_uri+' 。如无账号请先注册。仅为你发起的登录输入 '+user_code+
-    ' ，核对 SkillPlus 的技能'+(datasets?'和数据库':'')+'私库读写和提审权限后授权。完成后返回 Agent。')
+    ' ，核对 SkillPlus 的技能'+(datasets?'和数据库':'')+
+    (admin?'私库代办读写权限，完成多因素验证后授权。':'私库读写和提审权限后授权。')+'完成后返回 Agent。')
   const until=Date.now()+Math.min(900,expires_in)*1000
   let delay=interval*1000
   while(Date.now()+delay<until){
@@ -372,19 +390,21 @@ async function file(origin:string,profile:string,create=false){
   const path=join(await personalRoot(create),sha(origin)+'-'+profile+'.json')
   return create?path:privateFile(path)
 }
-export async function login(origin:string,send:typeof fetch,display:(text:string)=>void,datasets=false){
-  const access=await deviceLogin(origin,send,display,sleep,datasets)
+export async function login(origin:string,send:typeof fetch,display:(text:string)=>void,datasets=false,admin=false){
+  const access=await deviceLogin(origin,send,display,sleep,datasets,admin)
   const user=await session(origin,send,access).account(datasets)
+  if(admin)check(user.role==='admin' && user.permissions.includes('authoring:delegate'),'需要管理员委托授权')
   const profile=randomBytes(16).toString('hex')
   await writeFile(await file(origin,profile,true),JSON.stringify(access),{flag:'wx',mode:0o600})
   return {...user,profile,message:'已登录。下一条私库命令使用 --profile '+profile+' ，请重新发起原操作。'}
 }
-export async function openSession(origin:string,send:typeof fetch,profile?:string,datasets=false){
+export async function openSession(origin:string,send:typeof fetch,profile?:string,datasets=false,owner?:string){
+  if(owner!==undefined)check(/^[a-f0-9]{64}$/.test(owner) && profile,'请核对作者标识及个人会话')
   if(profile===undefined)return createSession(origin,send,undefined,true)
   try{
     const access=JSON.parse(await readFile(await file(origin,profile),'utf8'))
     check(access && typeof access==='object')
-    return session(origin,send,access)
+    return createSession(origin,send,access,false,owner)
   }
   catch {throw new AccountError(guide(origin,datasets))}
 }
