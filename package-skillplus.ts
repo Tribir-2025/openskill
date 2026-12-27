@@ -7,7 +7,7 @@ const root=import.meta.dirname
 const source='.agents/skills/skillplus'
 const files=[
   'LICENSE','config.json','SKILL.md','references/host.md','references/share.md',
-  'scripts/account.ts','scripts/assist.ts','scripts/host_v1.py','scripts/privacy.ts','scripts/share.ts','scripts/skillplus.ts'
+  'scripts/account.ts','scripts/assist.ts','scripts/bundles.ts','scripts/host_v1.py','scripts/privacy.ts','scripts/share.ts','scripts/skillplus.ts'
 ]
 const git=(...args:string[])=>execFileSync('git',args,{cwd:root,env:{...process.env,TZ:'UTC'}})
 const args=process.argv.slice(2)
@@ -51,7 +51,7 @@ if(args.length){
     throw Error('工作目录的 ZIP 或摘要与当前技能不一致')
   // ZIP 与源码逐字节一致后，再用同版客户端调用已注册的服务处理器。
   execFileSync(process.execPath,['--test','test/skillplus-contract.test.ts','test/catalog.test.ts',
-    'test/binding.test.ts','test/assist.test.ts'],{cwd:root,stdio:'inherit'})
+    'test/binding.test.ts','test/assist.test.ts','test/bundles.test.ts'],{cwd:root,stdio:'inherit'})
   verifyHead()
   console.log('SkillPlus 契约与发布包核对通过',commit,sha256)
   process.exit(0)

@@ -118,3 +118,22 @@ Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工
 仓库可见性与数据期限独立。private 只对所有者和团队成员可见，公开目录不收录。public 可公开检索，公开数据默认 open，无需额外授权。仅所有者主动对指定库启用 after_7_days 时，首次有效交付满 7 天后才要求授权。既有受限渠道、章节和付费协议仍单独执行。操作见 [SkillPlus 仓库设置](.agents/skills/skillplus/references/share.md#仓库和数据访问)。
 
 版本分享命令可加 `--dry-run` 核对影响范围。离线打包可以按语言和编号选取 SkillHub 示例，见[操作说明](.agents/skills/skillplus/references/share.md#预检与-skillhub-示例)。
+
+## 私有规则与只读快照
+
+SkillPlus 可从选定的规则条款和小型只读快照生成私有指令包，通过 MCP 锁定、校验和运行。适合按精确键查询并比较数值上限。每次运行使用独立的受限指令解释器，无通用脚本或联网工具。参阅[个人操作](.agents/skills/skillplus/SKILL.md#私有上下文包-v2)和[字段说明](.agents/skills/skillplus/references/host.md#私有上下文接口)。
+
+在已安装冻结依赖的项目根目录运行以下命令。示例仅使用合成身份、内存 SQLite 和临时回环端口。勿将示例服务暴露给其他用户。
+
+```sh
+node examples/context.ts
+node examples/context.ts serve
+node --test test/bundles.test.ts test/skillplus-contract.test.ts
+node examples/legacy.ts
+```
+
+首条命令从零导入课程容量样本并打印逐次结果。serve 单独启动服务，打印入口、来源与两版回执，按 Ctrl+C 停止。用 scripts/bundles.ts 的 mcp(endpoint, 'author') 连接示例，其他合成会话为 other、reader、searcher 和 limited。完整克隆可运行最后一条命令，从冻结的 Git 对象提取历史客户端并对比 v1 契约。
+
+自定义合成实验可用 `node examples/context.ts compare 文件.json`。文件含 config（见 examples/context.ts 的 example）、cases、attempts 和按 caseId 索引的 answers。评分器单独持有 answers，仅向服务提交题目和输入。计划固定双版本、题集摘要、主体、运行器和时限。逐题交替运行，总分母含缺证和错误。服务计时从租约取包开始，到交付复核结束。工具计时含授权，冷下载单列。拒绝与超时单报，不计成功。结果与题目可能含敏感信息，只在获准环境留存。
+
+升级需先应用同版 src/schema.sql 与 src/runtime-grants.sql，服务部署还需只读提供 SkillPlus 的 scripts 目录。context_object 保存不可变版本，context_policy 单独控制授权。context_plan、context_lease 与 context_event 记录计划、取包、工具摘要和结果。每个执行使用一次性租约，进程异常退出后缺失结果不计分，复测请开新计划。运行前核对日志留存与本机并发资源预算。公开发布与私有执行相互独立。

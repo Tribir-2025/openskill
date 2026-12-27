@@ -1,5 +1,6 @@
 import {createHash,randomBytes} from 'node:crypto'
 import {containsSecret} from './privacy.ts'
+import {bundles,mcp} from './bundles.ts'
 import {digest} from './share.ts'
 import {homedir} from 'node:os'
 import {lstat,mkdir,mkdtemp,readFile,realpath,rename,rmdir,unlink,writeFile} from 'node:fs/promises'
@@ -115,6 +116,10 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
   }
   return {
     account,allow,
+    context(){
+      signedIn(true)
+      return bundles(mcp(origin+'/mcp',credentials!.access_token,send))
+    },
     async share(key:string,manifest_digest:string,visibility:'private'|'public',scope:{channel:string,app:string,purpose:string},member?:string,preview=false){
       check(id(key) && /^[a-f0-9]{64}$/.test(manifest_digest) && ['private','public'].includes(visibility) &&
         (member===undefined||visibility==='private'&&/^[a-f0-9]{64}$/.test(member)),'请核对分享目标和范围')

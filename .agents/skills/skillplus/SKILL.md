@@ -1,6 +1,6 @@
 ---
 name: skillplus
-description: 管理普通 Agent 的 OpenSkill 技能，协助注册登录、查找下载、安装更新、从会话提炼方法和数据、保存私有版本及申请人工发布。
+description: 管理 OpenSkill 技能，协助登录、查找下载、安装更新、从会话提炼方法和数据、生成私有上下文包、受控执行及申请人工发布。
 metadata:
   category: tool
   material_requirement: none
@@ -59,3 +59,13 @@ MCP 可用 `catalog.search`、`version.resolve`、`package.fetch`。带同一渠
 数据操作先用 `data-intent 文件.json` 离线核对摘要。资源目录 library、查询与写入见 references/host.md。
 
 - 仓库权限使用 repo-get、repo-set、shared、shared-reuse，见 references/share.md。
+
+## 私有上下文包 v2
+
+用户指定目标、规则条款和表格快照时，先核对其个人会话、可上传范围与版本。使用 login --datasets 取得本人的授权。在本地生成一个仅含 name 和 args 的 JSON 文件，核对内容和 SHA-256。运行 `node scripts/skillplus.ts context 请求文件绝对路径 --reviewed 文件摘要 --origin 服务源 --profile 个人会话`。不要让用户拼装网络请求。每次只操作用户明确选定的版本。仅在用户同意生成并保存时执行 publish，未给提示词就留空，脚本自动读取所选材料、生成指令及清单并上传私有包。公开须另行审核，本入口不支持公开发布。
+
+- 用 source.put 导入一份按条款编号组织的规则文档或只读表格快照。新内容换 version。source.get 按 id、kind、version 和文档 section 读取。只传所需条款和列，避免个人信息。获得整包的用户能读到快照中的所有行。
+- 用 bundle.search 按 goal 查找，核对 owner、skill、version、sha256，保留返回条目作为 pin。bundle.fetch 仅下载校验。仅在明确获准执行时，使用 bundle.run 并提供 pin、input 和只读工具 allow。缺少工具、数据授权、版本或摘要时停止，不自行换版。
+- source.manage 和 bundle.manage 的 grant 替换指定成员在该版本的权限，空数组取消。删除源会保留历史包及审计记录，须先说明并确认。revoke 永久阻止受控读取，无法召回先前导出的明文。
+
+可用参数和宿主操作见[上下文接口](references/host.md#私有上下文接口)。

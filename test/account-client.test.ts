@@ -398,7 +398,9 @@ test('个人 CLI 经文件摘要和仓库基线确认后才修改团队，目标
   const {send,close,pool}=fixture()
   t.after(close)
   const before=process.env.HOME
+  const profileHome=process.env.USERPROFILE
   process.env.HOME=home
+  process.env.USERPROFILE=home
   try{
     const {mkdir}=await import('node:fs/promises')
     const dir=join(home,'.skillplus')
@@ -456,5 +458,7 @@ test('个人 CLI 经文件摘要和仓库基线确认后才修改团队，目标
   }finally{
     if(before===undefined)delete process.env.HOME
     else process.env.HOME=before
+    if(profileHome===undefined)delete process.env.USERPROFILE
+    else process.env.USERPROFILE=profileHome
   }
 })

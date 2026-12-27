@@ -44,3 +44,29 @@ Codex、OpenCode 等受信宿主使用已签名的 SkillPlus DataManager，调�
 演示审核登记可由受信宿主调用 `await manager.execute("artifact_identity")` 查询本人本代演示标识。此标识不是授权，不接受查询其他账号。审核条目可用 skill 固定技能标识、版本与包摘要。播放和分段读取均复核审核、权限与技能版本。
 
 资源管理 v1 由独立配置的 trust.workspaceWriters 应用调用 host_v1.workspace(client, signer, command)。仅本人关联的账号可管理私有内容。kind 取 bank 或 scene。action 为 list 时传 offset，read 时传 id、base，save 时增加 revision 和 resource，新建的 id 与 revision 为同一个 UUIDv4 且 base 为空值。archive 和 restore 不传 resource。编辑需提交当前版本 base，每次修改使用新 UUIDv4，超时复用原命令。resource 由 name 和 items 组成，题目含 stem、answer、explanation，演示步骤含 label、x、y、ms。扫描通过才可读，正式发布和执行还需另审。
+
+## 私有上下文接口
+
+Python 宿主使用 `await manager.execute("context", resource="skill", target=absolute_path, reviewed=sha256_hex)`。沿用已校验安装、HTTPS 服务源与个人 profile。宿主从用户选择构造本地 JSON，请求摘要为文件原始字节的 SHA-256。下例引用已有来源，owner 用登录账号的公开主体摘要替换。
+
+```json
+{"name":"publish","args":{"owner":"<principal>","skill":"capacity","goal":"预约剩余名额","version":"revised","prompt":"","document":{"id":"guide","version":"a","section":"limit"},"snapshot":{"id":"sessions","version":"a"}}}
+```
+
+publish 为本地组合命令，依次调用两次 source.get 和一次 bundle.upload。其余名称直接对应 /mcp 中的同名个人工具。访问凭证只走授权头。v1 单文件技能不具备这些能力。服务缺少工具时应返回 unsupported_operation，不回退执行。
+
+| 名称 | args 字段 |
+|---|---|
+| source.put | kind 取 document 或 snapshot，id、version、content。文档示例为 `{"limit":{"text":"扣除已约名额","parameter":"seats","formula":["$capacity","$booked","-"]}}`。快照示例为 `{"keys":["course"],"rows":[{"course":"art","capacity":20,"booked":9}]}` |
+| source.get | kind、id、version，可指定 owner，文档还需 section |
+| source.manage | kind、id、version、action，可选 grant、bind、unbind、delete、revoke。grant 还需 member 和 rights 数组，仅可授 read。delete 需 confirmHistory 为 true |
+| bundle.search | goal 精确匹配，可加 owner、skill、version。只有 search 权限时仅返回坐标 |
+| bundle.fetch | pin 为搜索返回的完整对象。需 download 及两源的 read |
+| bundle.run | pin、input、allow。例 `{"course":"art","seats":9}` 与 `["document.read","snapshot.query"]`。需额外 run。timeoutMs 默认 30000，不自动重试 |
+| bundle.manage | pin、action。grant 还需 member 及 rights，分别支持 search、download、run、evaluate、report。revoke 撤版 |
+| bundle.plan | 两个 pins、cases 数组、attempts、allow，可加 timeoutMs。每题含 caseId、question、input。需 evaluate、report、download、run。执行时在 bundle.run 加 planId、从零开始的 slot，按尝试、题目、版本顺序排列，每个位置仅可执行一次 |
+| bundle.report | 本人 runId 或 planId 二选一。须仍有 report、download 与来源权限，评测记录另需 evaluate |
+
+只支持有界的正整数需求与数值上限比较。公式用逆波兰表示法，最多 64 项，允许安全整数、以 $ 开头的数值列和 +、-、*、min、max。按 keys 精确匹配唯一一行，缺行返回 unknown，参数不合规返回 invalid 且不读表。使用 scripts/bundles.ts 的 instruction 生成自定义公式指令。运行器不解析任意代码或自然语言。包格式 openskill.decision/2 按递归排序对象键后的紧凑 UTF-8 JSON 计算 SHA-256，数组顺序不变，提示词按 JSON 字符串计算。锁定清单中的 document 摘要覆盖选定条款，snapshot 摘要覆盖整份表。验证失败应停止。
+
+成员权限与登录 scope 取交集。文档和包使用 library:read 或 library:write，快照使用 dataset:read 或 dataset:write。仅所有者能写。授权读取文档覆盖该文档版本全部条款，需要条款级隔离时请分别导入。解绑阻止新打包，删除为逻辑删除，历史版本和已生成包仍可受控读取，撤版或撤权会在下次访问时阻断。明文导出不可追回。

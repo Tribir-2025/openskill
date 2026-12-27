@@ -171,7 +171,7 @@ async def check_share_commands():
         scripts = Path(__file__).resolve().parents[1] / ".agents/skills/skillplus/scripts"
         archive = base / "skillplus.zip"
         with ZipFile(archive, "w") as z:
-            for name in ["skillplus.ts", "account.ts", "share.ts", "assist.ts", "privacy.ts", "host_v1.py"]:
+            for name in ["skillplus.ts", "account.ts", "share.ts", "assist.ts", "privacy.ts", "bundles.ts", "host_v1.py"]:
                 data = (scripts / name).read_bytes()
                 file = base / "skillplus/scripts" / name
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +198,10 @@ async def check_share_commands():
                 else:
                     raise AssertionError("必须明确选择允许的分享范围")
             assert launch.call_count == 2
+            await manager.execute("context", resource="skill", target=str(base / "request.json"), reviewed="b"*64)
+            assert list(launch.call_args.args[2:]) == [
+                "context", str(base / "request.json"), "--origin", "https://example.org",
+                "--profile", "c"*32, "--reviewed", "b"*64]
             await manager.execute("share", resource="skill", reviewed="b"*64, target=target, visibility="public", dry_run=True)
             assert "--dry-run" in launch.call_args.args
             await manager.execute("pack", resource="skill", target=target, root=folder, examples_file="examples.json",

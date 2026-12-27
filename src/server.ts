@@ -8,6 +8,7 @@ import {GuestExpired} from './datasets/guest.ts'
 import {AccountRequired} from './accounts/identity.ts'
 import {transaction,type Pool,RequestError} from './db.ts'
 import {routes,type Router} from './routes.ts'
+import {contextHandler,type ReadHook} from './context/service.ts'
 import {service} from './service.ts'
 import {repositoryRoutes} from './accounts/repositories.ts'
 import {workspaceRoutes} from './workspace.ts'
@@ -34,7 +35,7 @@ function checkMerchant(merchant:NativeMerchant,trust:Trust){
   return {appId:merchant.appId,merchantId:merchant.merchantId}
 }
 
-export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key:string,cert:string},accounts?:Accounts,merchant?:NativeMerchant) {
+export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key:string,cert:string},accounts?:Accounts,merchant?:NativeMerchant,readHook?:ReadHook) {
   if(merchant)checkMerchant(merchant,trust)
   const auth=authentication(trust,clock)
   const app=fastify({logger:false,bodyLimit:262144,requestTimeout:15000,connectionTimeout:30000,
@@ -120,6 +121,9 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
       FROM private_dataset,dataset_review,dataset_publisher WHERE FALSE
       UNION ALL SELECT NULL,NULL,NULL,NULL,NULL,NULL FROM repository_profile,repository_gate,
       repository_member,repository_reader,repository_window WHERE FALSE`)
+      for(const table of ['context_object','context_policy','context_plan','context_lease','context_event'])
+        await db.query(`EXPLAIN INSERT INTO ${table} SELECT * FROM ${table} WHERE FALSE`)
+      await db.query('EXPLAIN UPDATE context_policy SET permissions=permissions,state=state WHERE FALSE')
       await db.query(`EXPLAIN INSERT INTO dataset_head(owner_id,database_id,private_id)
         SELECT owner_id,database_id,private_id FROM dataset_head WHERE FALSE
         ON CONFLICT(owner_id,database_id) DO UPDATE SET private_id=excluded.private_id`)
@@ -199,7 +203,8 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
       return reply.code(invalid?400:503).send(marketPage(null,false,!!account,invalid))
     }
   })
-  routes(app as unknown as Router,api,auth,instructions(signIn),accountGuide,expiredGuide)
+  routes(app as unknown as Router,api,auth,instructions(signIn),accountGuide,expiredGuide,
+    contextHandler(pool,accounts,clock,readHook))
   repositoryRoutes(app as unknown as Router,pool,accounts,clock)
   workspaceRoutes(app as unknown as Router,pool,auth,clock)
   sessionRoutes(app as unknown as Router,pool,auth,clock)

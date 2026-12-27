@@ -46,7 +46,7 @@ const scope = ['app','channel','purpose']
 const version = [...scope,'skill_id','version','package_digest']
 
 // 会话、来源和输入归属由宿主中间件验证，不从请求体读取身份。
-export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,loginGuide?:string,accountGuide?:string,expiredGuide?:string) {
+export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,loginGuide?:string,accountGuide?:string,expiredGuide?:string,context?:Handler) {
   const catalog:Handler = async ({query}) => {
     required(query,scope)
     return api.catalog(query as Scope)
@@ -226,5 +226,5 @@ export function routes(app:Router, api:ReturnType<typeof service>, auth:Auth,log
   app.post('/v1/tasks/:task_id/renew',renew)
   app.post('/v1/tasks/:task_id/status',status)
   app.post('/v1/tasks/:task_id/cancel',cancel)
-  mountMcp(app,{manage,catalog,resolve,download,authorize,read,submit,status,cancel,inspectTrial,readTrial},loginGuide,accountGuide,auth.deadline,expiredGuide,auth.canManage)
+  mountMcp(app,{manage,catalog,resolve,download,authorize,read,submit,status,cancel,inspectTrial,readTrial},loginGuide,accountGuide,auth.deadline,expiredGuide,auth.canManage,context)
 }

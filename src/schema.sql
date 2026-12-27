@@ -264,3 +264,25 @@ CREATE TABLE IF NOT EXISTS repository_window (
   scope_id TEXT PRIMARY KEY REFERENCES database_trial(scope_id),started_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
   CHECK(expires_at-started_at=604800000)
 );
+
+-- Immutable content and mutable access state have separate grants.
+CREATE TABLE IF NOT EXISTS context_object (
+  ref TEXT PRIMARY KEY, owner_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+  version TEXT NOT NULL, goal TEXT NOT NULL, content TEXT NOT NULL, sha TEXT NOT NULL,
+  UNIQUE(owner_id,kind,name,version)
+);
+CREATE TABLE IF NOT EXISTS context_policy (
+  ref TEXT PRIMARY KEY REFERENCES context_object(ref),
+  state TEXT NOT NULL CHECK(state IN ('bound','unbound','deleted','revoked')),
+  permissions TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_plan (
+  id TEXT PRIMARY KEY, actor TEXT NOT NULL, spec TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_lease (
+  id TEXT PRIMARY KEY, actor TEXT NOT NULL, plan TEXT NOT NULL, slot INTEGER NOT NULL,
+  deadline BIGINT NOT NULL, receipt TEXT NOT NULL, UNIQUE(plan,slot)
+);
+CREATE TABLE IF NOT EXISTS context_event (
+  id TEXT PRIMARY KEY, actor TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL
+);
