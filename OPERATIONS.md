@@ -101,3 +101,9 @@ node test/postgres.integration.ts --clamd /run/clamav/clamd.ctl
 ## 仓库权限升级
 
 由库所有者在目标架构内执行 src/upgrade-repositories.sql，再应用 src/runtime-grants.sql 和独立任务角色的 src/task-worker-grants.sql，最后重启服务。新库的 src/schema.sql 已包含仓库表。迁移只从唯一、经独立审批且摘要相符的发布记录恢复公开归属，不覆盖已设置的可见性。上线前核对所有已发布技能的归属，若缺失或冲突须暂停并由管理者核实。默认不创建任何七天策略或计时记录。
+
+### 一次性 PostgreSQL 16 角色夹具
+
+仅在新建的 openskill_test 上执行，使用受限 Unix 套接字目录，禁止 TCP。隔离库初始化者先为本次运行生成前缀 fixture_ 加 16 个随机小写十六进制字符。用该前缀分别拼接 _api、_settlement、_http、_worker、_old，预建五个 LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB 角色，不授成员关系，不复用已有角色。仅允许相应测试进程在隔离环境中使用这些登录名，禁止测试进程登录初始化者。测试建表账号是独立非超级用户，仅需该一次性库的所有权及 CREATEROLE，设置 createrole_self_grant=set 用于其他临时角色。PG16 非超级用户自行建角色时会记录 ADMIN 成员关系，严格独立的执行与结算角色必须预建。
+
+将前缀设置在测试进程的 OPENSKILL_TEST_ROLE_PREFIX，PGHOST 指向隔离套接字目录，指定 PGPORT、PGDATABASE 和 PGUSER。运行 `node --test test/postgres.integration.ts test/task-worker-grants.test.ts`，核对 3 项均执行。测试直接以预建角色连接，原有授权检查保持启用。无论进程是否成功，初始化者都须在结束时核对并清除本次五个角色与残留测试模式，关闭并销毁一次性库。不要在共享集群使用此流程。

@@ -53,12 +53,16 @@ Python 宿主使用 `await manager.execute("context", resource="skill", target=a
 {"name":"publish","args":{"owner":"<principal>","skill":"capacity","goal":"预约剩余名额","version":"revised","prompt":"","document":{"id":"guide","version":"a","section":"limit"},"snapshot":{"id":"sessions","version":"a"}}}
 ```
 
-publish 为本地组合命令，依次调用两次 source.get 和一次 bundle.upload。其余名称直接对应 /mcp 中的同名个人工具。访问凭证只走授权头。v1 单文件技能不具备这些能力。服务缺少工具时应返回 unsupported_operation，不回退执行。
+publish 通常依次调用两次 source.get 和一次 bundle.upload。普通文本条款可以是字符串或仅含 text 的对象。用 mode=text 指定文本模式，prompt 原样保留，省略或为空时按 goal 生成指令。结构化规则默认使用数值模式，也可显式指定 mode=decision。以 JSON 对象或数组形式开始的提示词只按结构化格式解析，解析失败停止。清单标明格式、指令、所选文档条款及表快照的版本和摘要。
+
+已有个人单文件技能时用 attach 代替 publish，指定上例中的字段，去掉 prompt，将 skill 和 version 设为本人已上传的精确版本。此命令依次执行 skill.lookup 和 bundle.attach。已有原件回执也可将 skill.lookup 的完整返回放到 publish 的 original 中。只有本人能接入、下载和执行这种包，不能转授。服务在每次受控读取时复核原件版本、隔离状态和原始 UTF-8 字节摘要。旧目录保持不变。其余名称直接对应 /mcp 中的同名个人工具。访问凭证只走授权头。服务缺少工具时返回 unsupported_operation，停止执行。
 
 | 名称 | args 字段 |
 |---|---|
 | source.put | kind 取 document 或 snapshot，id、version、content。文档示例为 `{"limit":{"text":"扣除已约名额","parameter":"seats","formula":["$capacity","$booked","-"]}}`。快照示例为 `{"keys":["course"],"rows":[{"course":"art","capacity":20,"booked":9}]}` |
 | source.get | kind、id、version，可指定 owner，文档还需 section |
+| skill.lookup | owner、skill、version，仅返回本人精确版本的 id、version、manifest_digest、sha256 |
+| bundle.attach | owner、skill、version、goal、original、document、snapshot，原件由服务端读取 |
 | source.manage | kind、id、version、action，可选 grant、bind、unbind、delete、revoke。grant 还需 member 和 rights 数组，仅可授 read。delete 需 confirmHistory 为 true |
 | bundle.search | goal 精确匹配，可加 owner、skill、version。只有 search 权限时仅返回坐标 |
 | bundle.fetch | pin 为搜索返回的完整对象。需 download 及两源的 read |
@@ -67,6 +71,8 @@ publish 为本地组合命令，依次调用两次 source.get 和一次 bundle.u
 | bundle.plan | 两个 pins、cases 数组、attempts、allow，可加 timeoutMs。每题含 caseId、question、input。需 evaluate、report、download、run。执行时在 bundle.run 加 planId、从零开始的 slot，按尝试、题目、版本顺序排列，每个位置仅可执行一次 |
 | bundle.report | 本人 runId 或 planId 二选一。须仍有 report、download 与来源权限，评测记录另需 evaluate |
 
-只支持有界的正整数需求与数值上限比较。公式用逆波兰表示法，最多 64 项，允许安全整数、以 $ 开头的数值列和 +、-、*、min、max。按 keys 精确匹配唯一一行，缺行返回 unknown，参数不合规返回 invalid 且不读表。使用 scripts/bundles.ts 的 instruction 生成自定义公式指令。运行器不解析任意代码或自然语言。包格式 openskill.decision/2 按递归排序对象键后的紧凑 UTF-8 JSON 计算 SHA-256，数组顺序不变，提示词按 JSON 字符串计算。锁定清单中的 document 摘要覆盖选定条款，snapshot 摘要覆盖整份表。验证失败应停止。
+openskill.decision/2 用于有界的正整数需求与数值上限比较。公式用逆波兰表示法，最多 64 项，允许安全整数、以 $ 开头的数值列和 +、-、*、min、max。按 keys 精确匹配唯一一行，缺行返回 unknown，参数不合规返回 invalid 且不读表。使用 scripts/bundles.ts 的 instruction 生成自定义公式指令。运行器按公式计算，描述文字不改变计算结果。
+
+openskill.text/2 需明确允许 ["document.read","snapshot.read"]。input 可为空对象，计划中的 question 作为问题。服务将原指令、目标、来源、问题、输入和所选材料交给配置的离线文本宿主，记录两次授权读取和一次 host.complete 摘要。返回 output.text 与 references。host_unavailable 或 host_unsupported 表示未执行，host_error 表示宿主失败，不自动改用其他解释器。不同格式不能混入一个双版计划。两种格式均按递归排序对象键后的紧凑 UTF-8 JSON 计算 SHA-256，数组顺序不变，提示词按 JSON 字符串计算。锁定清单中的 document 摘要覆盖选定条款，snapshot 摘要覆盖整份表。验证失败应停止。
 
 成员权限与登录 scope 取交集。文档和包使用 library:read 或 library:write，快照使用 dataset:read 或 dataset:write。仅所有者能写。授权读取文档覆盖该文档版本全部条款，需要条款级隔离时请分别导入。解绑阻止新打包，删除为逻辑删除，历史版本和已生成包仍可受控读取，撤版或撤权会在下次访问时阻断。明文导出不可追回。

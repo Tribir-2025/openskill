@@ -1,7 +1,9 @@
 import {requireThat,type Connection} from '../db.ts'
 import type {Actor} from '../accounts/authorization.ts'
-import {assemble,check,hash,identifier,label,pin,validateRule,validateTable,verify,
-  type Pin,type Bundle} from '../../.agents/skills/skillplus/scripts/bundles.ts'
+import {checked} from '../channel/publication.ts'
+import {isolated} from '../accounts/authoring.ts'
+import {assemble,check,exact,hash,identifier,label,pin,validateSection,validateTable,verify,textFormat,
+  type Pin,type Bundle,type Target,type Section} from '../../.agents/skills/skillplus/scripts/bundles.ts'
 
 type Kind='document'|'snapshot'|'bundle'
 type ObjectKey={owner:string,kind:Kind,id:string,version:string}
@@ -53,11 +55,30 @@ async function source(db:Connection,actor:Actor,k:ObjectKey,section?:string,hist
   const content=value[section!]
   return {id:k.id,version:k.version,section:section!,sha256:hash(content),content}
 }
+async function originalSkill(db:Connection,actor:Actor,target:Target){
+  read(actor,'bundle')
+  requireThat(actor.id===target.owner,'access_denied')
+  check(identifier(target.skill) && identifier(target.version),'invalid_reference')
+  const {rows:[row]}=await db.query(`SELECT * FROM private_skill
+    WHERE owner_id=$1 AND skill_id=$2 AND version=$3 FOR SHARE`,[actor.id,target.skill,target.version])
+  requireThat(row,'version_missing',404)
+  const manifest=checked(row)
+  requireThat(['pending','clean'].includes(String(row.scan)) && !await isolated(db,manifest),'source_unavailable')
+  return {archive:String(row.archive),reference:{id:String(row.id),version:manifest.version,
+    manifest_digest:String(row.manifest_digest),sha256:manifest.package_digest}}
+}
+
 async function selected(db:Connection,actor:Actor,b:Bundle,historical:boolean){
   const {owner,document:d,snapshot:s}=b.manifest
   const doc=await source(db,actor,{owner,kind:'document',id:d.id,version:d.version},d.section,historical)
   const data=await source(db,actor,{owner,kind:'snapshot',id:s.id,version:s.version},undefined,historical)
-  check(hash(assemble(b.manifest,{...doc,section:d.section},data,b.manifest.generated?'':b.prompt))===hash(b),'source_integrity')
+  const original=b.manifest.original
+  if(original){
+    const {archive,reference}=await originalSkill(db,actor,b.manifest)
+    check(hash(reference)===hash(original) && b.prompt===archive,'original_mismatch')
+  }
+  check(hash(assemble(b.manifest,{...doc,section:d.section},data,b.manifest.generated?'':b.prompt,
+    original,b.manifest.format===textFormat?'text':'decision'))===hash(b),'source_integrity')
 }
 export async function authorized(db:Connection,actor:Actor,p:Pin,actions:string[]){
   read(actor,'bundle')
@@ -73,7 +94,11 @@ async function manage(db:Connection,actor:Actor,k:ObjectKey,args:any){
   requireThat(k.owner===actor.id,'access_denied')
   const row=await find(db,k)
   requireThat(row,'access_denied')
-  if(k.kind==='bundle')check(hash(pin(JSON.parse(row.content)))===hash(args.pin),'wrong_version')
+  if(k.kind==='bundle'){
+    const bundle=JSON.parse(row.content)
+    check(hash(pin(bundle))===hash(args.pin),'wrong_version')
+    requireThat(!bundle.manifest.original || args.action!=='grant' || !args.rights?.length,'private_original')
+  }
   const {action,member,rights}=args
   const acl=JSON.parse(row.permissions)
   let state=row.state
@@ -94,6 +119,19 @@ async function manage(db:Connection,actor:Actor,k:ObjectKey,args:any){
     ...(action==='grant'?{member,rights}:{})}
 }
 export async function registry(db:Connection,actor:Actor,name:string,args:any){
+  if(name==='skill.lookup')return (await originalSkill(db,actor,args)).reference
+  if(name==='bundle.attach'){
+    write(actor,'bundle')
+    const {owner,original,document:d,snapshot:s}=args
+    check(exact(d,['id','version','section']) && exact(s,['id','version']),'invalid_reference')
+    const {archive,reference}=await originalSkill(db,actor,args)
+    check(hash(reference)===hash(original),'original_mismatch')
+    const doc=await source(db,actor,{owner,kind:'document',id:d.id,version:d.version},d.section)
+    const table=await source(db,actor,{owner,kind:'snapshot',id:s.id,version:s.version})
+    const bundle=assemble(args,{...doc,section:d.section},table,archive,reference,'text')
+    const receipt=await registry(db,actor,'bundle.upload',{bundle})
+    return {...receipt,manifest:bundle.manifest}
+  }
   if(name.startsWith('source.')){
     const {kind,id,version,content}=args
     check(kind==='document'||kind==='snapshot','invalid_source')
@@ -105,7 +143,7 @@ export async function registry(db:Connection,actor:Actor,name:string,args:any){
     if(kind==='document'){
       check(content && typeof content==='object' && !Array.isArray(content) && Object.keys(content).length &&
         Object.keys(content).every(identifier),'invalid_document')
-      Object.values(content).forEach(x=>validateRule(x as Parameters<typeof validateRule>[0]))
+      Object.values(content).forEach(x=>validateSection(x as Section))
     }else validateTable(content)
     check(Buffer.byteLength(JSON.stringify(content))<=180000,'content_limit')
     return {owner:k.owner,...await insert(db,k,content)}

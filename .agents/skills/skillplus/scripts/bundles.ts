@@ -9,9 +9,21 @@ export type Part<T>=Reference & {content:T}
 export type Selection={document:Reference & {section:string},snapshot:Reference}
 export type Target={owner:string,skill:string,version:string,goal:string}
 export type Pin=Target & {sha256:string}
+export type Original=Reference & {manifest_digest:string}
+export type Section=Rule|string|{text:string}
 export type Bundle={
-  manifest:Target & Selection & {format:string,tools:string[],prompt:Reference,generated:boolean}
-  prompt:string,document:Rule,snapshot:Table
+  manifest:Target & Selection & {format:string,tools:string[],prompt:Reference,generated:boolean,original?:Original}
+  prompt:string,document:Section,snapshot:Table
+}
+export const textFormat='openskill.text/2'
+export const textTools=['document.read','snapshot.read']
+export const rawDigest=(text:string)=>createHash('sha256').update(text).digest('hex')
+export const plainText=(v:unknown):v is string=>typeof v==='string' && !!v.trim() && v.isWellFormed() &&
+  !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v) && Buffer.byteLength(v)<=65536
+export function validateSection(value:Section){
+  if(typeof value==='string')check(plainText(value),'invalid_document')
+  else if(exact(value,['text']))check(plainText(value.text),'invalid_document')
+  else validateRule(value as Rule)
 }
 export const tools=['document.read','snapshot.query']
 export const format='openskill.decision/2'
@@ -68,16 +80,35 @@ export function instruction(goal:string,rule:Rule,table:Table,program=rule.formu
     instruction:'Validate a positive integer, look up exact keys, return unknown on miss and compare the computed limit inclusively.',
     formula:program})
 }
-export function assemble(target:Target,document:Part<Rule> & {section:string},snapshot:Part<Table>,prompt=''):Bundle {
+export function assemble(target:Target,document:Part<Section> & {section:string},snapshot:Part<Table>,
+  prompt='',original?:Original,mode?:'text'|'decision'):Bundle {
   const {owner,skill,version,goal}=target
   check(/^[a-f0-9]{64}$/.test(owner) && identifier(skill) && identifier(version) && label(goal))
   const {content:rule,...doc}=document,{content:table,...data}=snapshot
   check(exact(doc,['id','version','section','sha256']) && exact(data,['id','version','sha256']) &&
     [doc.id,doc.version,doc.section,data.id,data.version].every(identifier) &&
     doc.sha256===hash(rule) && data.sha256===hash(table),'source_integrity')
-  validateRule(rule)
+  validateSection(rule)
   validateTable(table)
-  check(!table.keys.includes(rule.parameter) && typeof prompt==='string')
+  check(typeof prompt==='string' && (!mode || mode==='text'||mode==='decision'),'invalid_prompt')
+  const numeric=typeof rule==='object' && 'formula' in rule
+  // JSON-shaped input is reserved for the strict structured instruction parser.
+  const structured=/^\s*[\[{]/.test(prompt)
+  const useText=mode==='text' || original!==undefined || (!mode && (prompt?!structured:!numeric))
+  if(useText){
+    check(!structured && mode!=='decision','invalid_prompt')
+    const text=prompt || goal
+    check(plainText(text),'invalid_prompt')
+    if(original)check(exact(original,['id','version','sha256','manifest_digest']) &&
+      identifier(original.id) && original.version===version && original.sha256===rawDigest(text) &&
+      /^[a-f0-9]{64}$/.test(original.manifest_digest),'original_mismatch')
+    const manifest={owner,skill,version,goal,format:textFormat,tools:textTools,generated:!prompt,document:doc,snapshot:data,
+      prompt:{id:skill,version,sha256:hash(text)},...(original?{original}:{})}
+    const result={manifest,prompt:text,document:rule,snapshot:table}
+    check(!containsSecret(result) && Buffer.byteLength(JSON.stringify(result))<=220000,'invalid_content')
+    return result
+  }
+  check(numeric && !table.keys.includes(rule.parameter),'invalid_prompt')
   const text=prompt || instruction(goal,rule,table)
   let parsed
   try{parsed=JSON.parse(text)}catch{throw new BundleError('invalid_prompt')}
@@ -95,10 +126,10 @@ export function pin(b:Bundle):Pin{
   return {owner,skill,version,goal,sha256:hash(b)}
 }
 export function verify(b:Bundle,p:Pin){
-  check(b?.manifest?.format===format,'unsupported_format')
+  check(b?.manifest?.format===format || b?.manifest?.format===textFormat,'unsupported_format')
   check(hash(pin(b))===hash(p),'bundle_integrity')
   const expected=assemble(p,{...b.manifest.document,content:b.document},{...b.manifest.snapshot,content:b.snapshot},
-    b.manifest.generated?'':b.prompt)
+    b.manifest.generated?'':b.prompt,b.manifest.original,b.manifest.format===textFormat?'text':'decision')
   check(hash(expected)===p.sha256,'manifest_integrity')
   return b
 }
@@ -106,6 +137,8 @@ export function verify(b:Bundle,p:Pin){
 const source=['kind','id','version']
 const controls=['member','rights','confirmHistory']
 const contracts:Record<string,[string[],string[]]>={
+  'skill.lookup':[['owner','skill','version'],[]],
+  'bundle.attach':[['owner','skill','version','goal','original','document','snapshot'],[]],
   'source.put':[[...source,'content'],['owner']],
   'source.get':[source,['owner','section']],
   'source.manage':[[...source,'action'],['owner','section',...controls]],
@@ -121,7 +154,7 @@ export const operations=Object.keys(contracts)
 export function schema(name:string){
   const [required,optional]=contracts[name]
   const properties=Object.fromEntries([...required,...optional].map(field=>[field,{
-    type:['pin','bundle','input','content'].includes(field)?'object':
+    type:['pin','bundle','input','content','original','document','snapshot'].includes(field)?'object':
       ['allow','rights','pins','cases'].includes(field)?'array':
       ['slot','attempts','timeoutMs'].includes(field)?'integer':field==='confirmHistory'?'boolean':'string'
   }]))
@@ -173,13 +206,22 @@ export function bundles(call:Call){
     cache.set(p.sha256,structuredClone(bundle))
     return bundle as Bundle
   }
-  async function publish(request:Target & {document:{id:string,version:string,section:string},snapshot:{id:string,version:string},prompt?:string}){
-    const {owner,document,snapshot,prompt}=request
-    check(Object.keys(request).every(k=>['owner','skill','version','goal','document','snapshot','prompt'].includes(k)) &&
+  async function publish(request:Target & {document:{id:string,version:string,section:string},snapshot:{id:string,version:string},
+    prompt?:string,original?:Original,mode?:'text'|'decision'}){
+    const {owner,document,snapshot,prompt,original,mode}=request
+    check(Object.keys(request).every(k=>['owner','skill','version','goal','document','snapshot','prompt','original','mode'].includes(k)) &&
       exact(document,['id','version','section']) && exact(snapshot,['id','version']),'invalid_request')
+    if(original!==undefined){
+      check(!!original && prompt===undefined && (!mode || mode==='text'),'invalid_prompt')
+      const receipt=await call('bundle.attach',{owner,skill:request.skill,version:request.version,goal:request.goal,
+        original,document,snapshot})
+      check(receipt.pin.owner===owner && receipt.pin.skill===request.skill && receipt.pin.version===request.version &&
+        receipt.pin.goal===request.goal && hash(receipt.manifest.original)===hash(original),'wrong_receipt')
+      return receipt
+    }
     const doc=await call('source.get',{owner,kind:'document',...document})
     const data=await call('source.get',{owner,kind:'snapshot',...snapshot})
-    const bundle=assemble(request,doc,data,prompt)
+    const bundle=assemble(request,doc,data,prompt,undefined,mode)
     const receipt=await call('bundle.upload',{bundle})
     check(hash(receipt.pin)===hash(pin(bundle)),'wrong_receipt')
     return {...receipt,manifest:bundle.manifest}
@@ -202,6 +244,10 @@ export function bundles(call:Call){
   }
   async function command(name:string,args:any){
     if(name==='publish')return publish(args)
+    if(name==='attach'){
+      const {owner,skill,version}=args
+      return publish({...args,original:await call('skill.lookup',{owner,skill,version})})
+    }
     if(name==='bundle.fetch')return download(args.pin)
     if(name==='bundle.run'){
       const {pin,input,allow,...options}=args

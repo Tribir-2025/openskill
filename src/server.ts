@@ -9,6 +9,7 @@ import {AccountRequired} from './accounts/identity.ts'
 import {transaction,type Pool,RequestError} from './db.ts'
 import {routes,type Router} from './routes.ts'
 import {contextHandler,type ReadHook} from './context/service.ts'
+import type {TextHost} from './context/text.ts'
 import {service} from './service.ts'
 import {repositoryRoutes} from './accounts/repositories.ts'
 import {workspaceRoutes} from './workspace.ts'
@@ -35,7 +36,7 @@ function checkMerchant(merchant:NativeMerchant,trust:Trust){
   return {appId:merchant.appId,merchantId:merchant.merchantId}
 }
 
-export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key:string,cert:string},accounts?:Accounts,merchant?:NativeMerchant,readHook?:ReadHook) {
+export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key:string,cert:string},accounts?:Accounts,merchant?:NativeMerchant,readHook?:ReadHook,textHost?:TextHost) {
   if(merchant)checkMerchant(merchant,trust)
   const auth=authentication(trust,clock)
   const app=fastify({logger:false,bodyLimit:262144,requestTimeout:15000,connectionTimeout:30000,
@@ -204,7 +205,7 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
     }
   })
   routes(app as unknown as Router,api,auth,instructions(signIn),accountGuide,expiredGuide,
-    contextHandler(pool,accounts,clock,readHook))
+    contextHandler(pool,accounts,clock,readHook,textHost))
   repositoryRoutes(app as unknown as Router,pool,accounts,clock)
   workspaceRoutes(app as unknown as Router,pool,auth,clock)
   sessionRoutes(app as unknown as Router,pool,auth,clock)

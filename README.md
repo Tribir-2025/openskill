@@ -121,18 +121,21 @@ Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工
 
 ## 私有规则与只读快照
 
-SkillPlus 可从选定的规则条款和小型只读快照生成私有指令包，通过 MCP 锁定、校验和运行。适合按精确键查询并比较数值上限。每次运行使用独立的受限指令解释器，无通用脚本或联网工具。参阅[个人操作](.agents/skills/skillplus/SKILL.md#私有上下文包-v2)和[字段说明](.agents/skills/skillplus/references/host.md#私有上下文接口)。
+SkillPlus 可从文字任务、个人库中指定版本的 SKILL.md 或结构化规则，结合选定文档与只读快照生成私有包。通过 MCP 锁定并校验后，可分别交给本机授权文本宿主或数值规则解释器。数值模式按公式计算，无法解释正文。未配置文本宿主时仍可私存，文本任务返回未执行。参阅[个人操作](.agents/skills/skillplus/SKILL.md#私有上下文包-v2)和[字段说明](.agents/skills/skillplus/references/host.md#私有上下文接口)。
 
 在已安装冻结依赖的项目根目录运行以下命令。示例仅使用合成身份、内存 SQLite 和临时回环端口。勿将示例服务暴露给其他用户。
 
 ```sh
 node examples/context.ts
 node examples/context.ts serve
-node --test test/bundles.test.ts test/skillplus-contract.test.ts
+node examples/text.ts
+node --test test/bundles.test.ts test/text-context.test.ts test/skillplus-contract.test.ts
 node examples/legacy.ts
 ```
 
 首条命令从零导入课程容量样本并打印逐次结果。serve 单独启动服务，打印入口、来源与两版回执，按 Ctrl+C 停止。用 scripts/bundles.ts 的 mcp(endpoint, 'author') 连接示例，其他合成会话为 other、reader、searcher 和 limited。完整克隆可运行最后一条命令，从冻结的 Git 对象提取历史客户端并对比 v1 契约。
+
+第三条命令将两个普通文本技能存入个人库，按精确版本接入并比较。示例宿主 examples/table-host.mjs 只支持限定语法的列选择、排序、计数和文字替换，不具备通用语言推理能力。它只从标准输入读取一份 JSON，输出含 text 或 unsupported 的 JSON。运行示例需 Node 26。为 buildApp 的 textHost 注入 src/context/text.ts 中的 isolatedHost，入口必须是管理员已审核、只读的本地单文件模块。每次调用为独立进程，禁止联网、写文件和启动子进程。接已有宿主时实现 TextHost.complete(request, signal)，为固定的离线引擎、版本和参数配置唯一 id，遵守取消信号。直接适配器属于可信服务代码，须另行隔离，不能将输入或材料传出，也不接收上传脚本。宿主输入只有原指令、来源、问题、用户输入和材料。计划绑定宿主，答案由评分端保管。报告的 accuracy、coverage 分母均为计划数，executedAccuracy 仅以有证据的已执行次数为分母，分母为零时返回 null。
 
 自定义合成实验可用 `node examples/context.ts compare 文件.json`。文件含 config（见 examples/context.ts 的 example）、cases、attempts 和按 caseId 索引的 answers。评分器单独持有 answers，仅向服务提交题目和输入。计划固定双版本、题集摘要、主体、运行器和时限。逐题交替运行，总分母含缺证和错误。服务计时从租约取包开始，到交付复核结束。工具计时含授权，冷下载单列。拒绝与超时单报，不计成功。结果与题目可能含敏感信息，只在获准环境留存。
 

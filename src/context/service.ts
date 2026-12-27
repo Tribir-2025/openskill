@@ -3,7 +3,8 @@ import {authenticate,type Accounts} from '../accounts/authorization.ts'
 import {transaction,requireThat,RequestError,type Pool,type Connection} from '../db.ts'
 import type {Handler} from '../routes.ts'
 import {containsSecret} from '../../.agents/skills/skillplus/scripts/privacy.ts'
-import {BundleError,check,exact,hash,identifier,label,tools,validateRequest,
+import {runText,type TextHost} from './text.ts'
+import {BundleError,check,exact,hash,identifier,label,textFormat,validateRequest,
   type Pin,type Row} from '../../.agents/skills/skillplus/scripts/bundles.ts'
 import {registry,authorized} from './store.ts'
 import {run,runner,timeout,type Trace,type ReadHook} from './runner.ts'
@@ -14,7 +15,8 @@ const validInput=(input:Row)=>input && typeof input==='object' && !Array.isArray
   Object.keys(input).length<=9 && Object.keys(input).every(identifier) &&
   Object.values(input).every(x=>label(x)||Number.isSafeInteger(x))
 const validLimit=(ms:number)=>Number.isInteger(ms) && ms>=1 && ms<=timeout
-const validateTools=(allow:string[])=>check(Array.isArray(allow) && hash([...allow].sort())===hash(tools),'tool_denied')
+const validateTools=(allow:string[],expected:string[])=>check(Array.isArray(allow) &&
+  hash([...allow].sort())===hash(expected),'tool_denied')
 export function schedule(plan:Plan){
   const slots=[]
   for(let attempt=1;attempt<=plan.attempts;attempt++){
@@ -30,7 +32,8 @@ async function event(db:Connection,id:string,actor:string,kind:string,payload:un
 const reason=(error:unknown)=>error instanceof RequestError?'access_denied':
   error instanceof BundleError?error.message:'tool_error'
 
-export function contextHandler(pool:Pool,accounts:Accounts|undefined,clock:()=>number,hook?:ReadHook):Handler{
+export function contextHandler(pool:Pool,accounts:Accounts|undefined,clock:()=>number,hook?:ReadHook,host?:TextHost):Handler{
+  const capability=(format:string)=>format===textFormat?{runner:textFormat,host:host?.id??null}:{runner}
   return async req=>{
     const {name}=req.params
     const header=req.transport?.headers?.authorization
@@ -59,11 +62,16 @@ export function contextHandler(pool:Pool,accounts:Accounts|undefined,clock:()=>n
           cases.every(c=>exact(c,['caseId','question','input']) && identifier(c.caseId) && label(c.question) && validInput(c.input)) &&
           new Set(cases.map(c=>c.caseId)).size===cases.length && Number.isInteger(attempts) && attempts>=1 &&
           attempts<=10 && validLimit(timeoutMs),'invalid_plan')
-        validateTools(allow)
-        const spec={pins,cases,attempts,allow,timeoutMs,runner,model:null,retries:0,questions:hash(cases),principal:who}
         const planId=randomUUID()
         return await transaction(pool,async db=>{
-          for(const p of pins)await authorized(db,actor,p,['download','run','evaluate','report'])
+          const engines=[]
+          for(const p of pins){
+            const b=await authorized(db,actor,p,['download','run','evaluate','report'])
+            validateTools(allow,b.manifest.tools)
+            engines.push(capability(b.manifest.format))
+          }
+          check(hash(engines[0])===hash(engines[1]),'incompatible_plan')
+          const spec={pins,cases,attempts,allow,timeoutMs,...engines[0],model:null,retries:0,questions:hash(cases),principal:who}
           await db.query('INSERT INTO context_plan VALUES ($1,$2,$3)',[planId,who,JSON.stringify(spec)])
           return {planId,...spec}
         })
@@ -99,7 +107,6 @@ export function contextHandler(pool:Pool,accounts:Accounts|undefined,clock:()=>n
       check(Object.hasOwn(args,'planId')===Object.hasOwn(args,'slot'),'invalid_plan')
       const {pin,input,allow,timeoutMs=timeout,planId,slot=0}=args
       check(validInput(input) && validLimit(timeoutMs) && Number.isSafeInteger(slot) && slot>=0,'invalid_input')
-      validateTools(allow)
       const runId=randomUUID()
       const actions=['download','run']
       if(planId!==undefined){
@@ -109,17 +116,20 @@ export function contextHandler(pool:Pool,accounts:Accounts|undefined,clock:()=>n
       const started=Date.now(),deadline=started+timeoutMs
       const {prompt,receipt}=await transaction(pool,async db=>{
         const bundle=await authorized(db,actor,pin,actions)
+        validateTools(allow,bundle.manifest.tools)
+        const engine=capability(bundle.manifest.format)
         let question
         if(planId!==undefined){
           const row=(await db.query('SELECT spec FROM context_plan WHERE id=$1 AND actor=$2',[planId,who])).rows[0]
           requireThat(row,'access_denied')
           const plan=JSON.parse(String(row.spec))
+          check(plan.runner===engine.runner && plan.host===engine.host,'host_changed')
           question=schedule(plan)[slot]
           check(question && hash(pin)===hash(question.pin) && hash(input)===hash(question.input) &&
             timeoutMs===plan.timeoutMs && hash(allow)===hash(plan.allow),'wrong_slot')
         }
         const receipt={runId,requestId,planId:planId??null,slot,...question,pin,input,allow,started,deadline,
-          runner,retries:0,fetchDigest:hash(bundle),principal:who}
+          ...engine,retries:0,fetchDigest:hash(bundle),principal:who}
         const lease=await db.query(`INSERT INTO context_lease VALUES ($1,$2,$3,$4,$5,$6)
           ON CONFLICT DO NOTHING RETURNING id`,[runId,who,planId??runId,slot,deadline,JSON.stringify(receipt)])
         check(lease.rows.length===1,'duplicate_slot')
@@ -131,7 +141,12 @@ export function contextHandler(pool:Pool,accounts:Accounts|undefined,clock:()=>n
         return transaction(pool,db=>authorized(db,current,pin,actions))
       }
       let outcome
-      try{outcome={output:await run(prompt,input,allow,deadline,trace,reload,hook)}}
+      try{
+        const output=receipt.runner===textFormat?
+          await runText(host,receipt.question??pin.goal,input,deadline,trace,reload):
+          await run(prompt,input,allow,deadline,trace,reload,hook,runId)
+        outcome={output}
+      }
       catch(e){outcome={error:reason(e)}}
       // No transaction spans tool calls. A lease has one immutable terminal event.
       try{

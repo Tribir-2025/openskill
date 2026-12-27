@@ -169,31 +169,51 @@ test('同题交替执行，独立核验取包与轨迹，缺失、串题、串�
 
 test('限时、中断与恢复，新运行保留原事件，交付前复核权限',async t=>{
   let fault='tool',calls=0
-  const env=await setup(t,async(tool,signal)=>{
+  const stages=new Map<string,string[]>()
+  const hook=async(tool:string,signal:AbortSignal,runId:string)=>{
+    const events=stages.get(runId)??[]
+    stages.set(runId,events)
+    events.push(tool)
     if(tool!=='snapshot.query')return
     calls++
     if(fault==='tool')throw Error('SYNTHETIC_INTERNAL')
-    if(fault==='delay')await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}))
+    if(fault==='delay')await new Promise<void>(resolve=>signal.addEventListener('abort',()=>{
+      events.push('cancelled')
+      resolve()
+    },{once:true}))
     if(fault==='deny')env.scopes.set('author','library:read')
-  })
+    events.push('returned')
+  }
+  const env=await setup(t,Object.assign(hook,{timeoutMs:(tool:string)=>
+    fault==='delay' && tool==='snapshot.query'?1000:undefined}))
   const {api,pin,call}=env
   const failed=await api.execute(pin,input,tools)
   assert.equal(failed.error,'tool_error')
   assert.equal(failed.output,undefined)
   fault='delay'
-  const delayed=await api.execute(pin,input,tools,{timeoutMs:1000})
+  const delayed=await api.execute(pin,input,tools)
+  assert.deepEqual(stages.get(delayed.runId),[...tools,'cancelled','returned'])
+  assert.equal(delayed.trace[1].status,'cancelled')
+  assert.ok(delayed.trace[1].ms>=950)
   assert.equal(delayed.error,'timeout')
   assert.equal(delayed.output,undefined)
   fault='normal'
   const ok=await api.execute(pin,input,tools)
   assert.equal(ok.output.value,8)
   assert.notEqual(ok.runId,failed.runId)
+  assert.notEqual(ok.runId,delayed.runId)
+  assert.deepEqual(stages.get(failed.runId),tools)
+  assert.deepEqual(stages.get(ok.runId),[...tools,'returned'])
+  assert.equal((await call('bundle.report',{runId:delayed.runId})).record.error,'timeout')
   assert.equal((await call('bundle.report',{runId:failed.runId})).record.error,'tool_error')
   fault='deny'
   await assert.rejects(api.execute(pin,input,tools),/access_denied/)
   assert.equal(calls,4)
   const rows=env.sqlite.prepare("SELECT payload FROM context_event WHERE kind='denied'").all()
   assert.equal(rows.length,1)
+  assert.deepEqual(stages.get(JSON.parse(String(rows[0].payload)).runId),[...tools,'returned'])
+  assert.equal(stages.size,4)
+  t.diagnostic(JSON.stringify([...stages]))
   assert.doesNotMatch(JSON.stringify(rows),/SYNTHETIC_INTERNAL|capacity|booked/)
 })
 
@@ -232,4 +252,17 @@ test('CLI 文件确认绑定个人会话，自动上传和执行分别核对',as
   const receipt=await command('publish',{...target,version:'cli'})
   assert.equal(receipt.generated,true)
   assert.equal((await command('bundle.run',{pin:receipt.pin,input,allow:tools})).output.value,8)
+})
+
+test('整次租约在查询前到期时，不进入快照工具也不交付结果',async t=>{
+  let queries=0
+  const {api,pin}=await setup(t,async(tool,signal)=>{
+    if(tool==='snapshot.query')queries++
+    await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}))
+  })
+  const expired=await api.execute(pin,input,tools,{timeoutMs:1000})
+  assert.equal(expired.error,'timeout')
+  assert.equal(expired.output,undefined)
+  assert.equal(queries,0)
+  assert.ok(expired.trace.every((event:any)=>event.tool!=='snapshot.query'))
 })

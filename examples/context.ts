@@ -8,7 +8,7 @@ import {executePlan,score} from '../src/context/evaluate.ts'
 
 const issuer='https://identity.example',audience='https://registry.example'
 export const principal=(sub:string)=>identity(issuer,sub)
-export async function sandbox(hook?:ReadHook){
+export async function sandbox(hook?:ReadHook,host?:import('../src/context/text.ts').TextHost,https?:{key:string,cert:string}){
   const {pool,sqlite}=database()
   const scopes=new Map([
     ['author','library:read library:write dataset:read dataset:write'],
@@ -23,7 +23,7 @@ export async function sandbox(hook?:ReadHook){
         iat:now,exp:now+60,client_id:'agent',scope:scopes.get(subject)}
     }
   }
-  const app=buildApp(pool,{issuers:{}},Date.now,undefined,accounts,undefined,hook)
+  const app=buildApp(pool,{issuers:{}},Date.now,https,accounts,undefined,hook,host)
   const endpoint=await app.listen({host:'127.0.0.1',port:0})+'/mcp'
   const call=mcp(endpoint,'author')
   return {endpoint,call,app,scopes,pool,sqlite,api:bundles(call),async close(){await app.close();sqlite.close()}}

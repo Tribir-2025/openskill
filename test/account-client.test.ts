@@ -1,6 +1,5 @@
 import type {TestContext} from 'node:test'
-import {execFile} from 'node:child_process'
-import {promisify} from 'node:util'
+import {spawn} from 'node:child_process'
 import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -240,7 +239,7 @@ async function privateHome(t:TestContext) {
 }
 
 // 每条命令在隔离的个人目录和新进程中运行。只返回身份摘要，凭据不进入测试输出。
-async function command(home:string,args:string[],response?:object,status=200) {
+async function command(home:string,args:string[],response?:object,status=200,ready=async()=>{}) {
   const source=`
     import {run} from ${JSON.stringify(new URL('../.agents/skills/skillplus/scripts/skillplus.ts',import.meta.url).href)}
     import {openSession} from ${JSON.stringify(new URL('../.agents/skills/skillplus/scripts/account.ts',import.meta.url).href)}
@@ -249,6 +248,11 @@ async function command(home:string,args:string[],response?:object,status=200) {
     if(homedir()!==process.env.HOME)throw Error('未进入隔离的个人目录')
     const {args,response,status}=JSON.parse(process.argv[1])
     const calls=[]
+    await new Promise(resolve=>{
+      process.once('message',resolve)
+      process.send('ready')
+    })
+    process.disconnect()
     const send=async(url,options)=>{
       const key=/^Guest ([a-zA-Z0-9_-]{43})$/.exec(new Headers(options.headers).get('authorization'))?.[1]
       if(!key || options.redirect!=='error' || options.credentials!=='omit')throw Error('需要独立游客凭据')
@@ -264,16 +268,49 @@ async function command(home:string,args:string[],response?:object,status=200) {
     }
     catch(e){console.log(JSON.stringify({error:e.message,calls}))}
   `
-  const {stdout}=await promisify(execFile)(process.execPath,
-    ['--input-type=module','--eval',source,JSON.stringify({args,response,status})],
-    {env:{HOME:home,USERPROFILE:home},windowsHide:true,timeout:10000})
-  return JSON.parse(stdout)
+  // Process startup includes parsing every CLI module. Time the operation only after all
+  // participants have loaded them and verified their isolated home.
+  const child=spawn(process.execPath,['--input-type=module','--eval',source,JSON.stringify({args,response,status})],
+    {env:{HOME:home,USERPROFILE:home},windowsHide:true,stdio:['ignore','pipe','pipe','ipc']})
+  return new Promise<any>((resolve,reject)=>{
+    let stdout='',phase='startup'
+    const stop=()=>{
+      child.kill()
+      reject(Error('guest process timed out during '+phase))
+    }
+    let timer=setTimeout(stop,60000)
+    child.stdout!.on('data',part=>{stdout+=part})
+    child.stderr!.resume()
+    child.once('error',reject)
+    child.once('close',code=>{
+      clearTimeout(timer)
+      if(code!==0)return reject(Error('guest process exited during '+phase))
+      try{resolve(JSON.parse(stdout))}catch(e){reject(e)}
+    })
+    child.once('message',async message=>{
+      if(message!=='ready')return stop()
+      phase='barrier'
+      await ready()
+      if(!child.connected)return
+      clearTimeout(timer)
+      phase='operation'
+      timer=setTimeout(stop,10000)
+      child.send('start')
+    })
+  })
 }
 
 test('个人命令并发首建和跨进程重开保持同一游客，不在不同服务或个人目录间共用',async t=>{
   const home=await privateHome(t)
   const account=(dir=home,site=origin)=>command(dir,['account','--origin',site])
-  const [a,b,c]=await Promise.all([account(),account(),account()])
+  const gate=Promise.withResolvers<void>()
+  let prepared=0
+  const first=()=>command(home,['account','--origin',origin],undefined,200,async()=>{
+    if(++prepared===3)gate.resolve()
+    await gate.promise
+  })
+  const [a,b,c]=await Promise.all([first(),first(),first()])
+  assert.equal(prepared,3)
   assert.equal(a.result?.role,'guest')
   assert.deepEqual(a,b)
   assert.deepEqual(a,c)
