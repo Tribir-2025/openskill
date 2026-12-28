@@ -13,10 +13,15 @@ export class AccountRequired extends RequestError {
   constructor() { super('请重新确认当前账号授权',401) }
 }
 
-export async function identify(db:Connection, owner:Owner) {
-  const {rows:[link]} = await db.query(`SELECT principal_id FROM principal_link
-    WHERE host=$1 AND subject=$2 AND owner_version=$3 AND active=1 FOR UPDATE`,
-    [owner.host,owner.subject,owner.owner_version])
-  if (!link) throw new AccountRequired()
+// 应用账号与独立站账号各有命名空间。签名认证后可重复计算关联，不写入独立账号绑定表。
+export function applicationId({host,subject}:Owner) {
+  return digest(['openskill:app:v1',host,subject])
+}
+
+export async function identify(db:Connection, owner:Owner, application=false) {
+  const {rows:[link]} = await db.query(`SELECT CASE WHEN active=1 AND owner_version=$3 THEN principal_id END AS principal_id
+    FROM principal_link WHERE host=$1 AND subject=$2 FOR UPDATE`,[owner.host,owner.subject,owner.owner_version])
+  if (!link && application) return 'app:v1:'+applicationId(owner)
+  if (!link?.principal_id) throw new AccountRequired()
   return String(link.principal_id)
 }

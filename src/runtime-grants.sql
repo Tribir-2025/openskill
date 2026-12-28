@@ -44,6 +44,8 @@ INSERT INTO pg_temp.os_write_access VALUES
   ('guest_execution','task_id,manifest_digest,accepted_at,deadline','lock_hint'),
   ('verified_publisher',NULL,'lock_hint'),
   ('review_admin',NULL,'lock_hint'),
+  ('authoring_admin',NULL,'lock_hint'),
+  ('delegated_action','*',NULL),
   ('private_skill','id,owner_id,skill_id,version,manifest,manifest_digest,archive,client,scan,next_scan',
     'scan,lease,next_scan,engine,scanned_at,scan_digest'),
   ('private_dataset','id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan',
@@ -116,7 +118,7 @@ ALTER TABLE guest_execution ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL 
 GRANT USAGE ON SCHEMA :"os_schema" TO :"os_runtime";
 GRANT SELECT ON principal_link,dataset_grant,dataset_scope,frozen_grant,binding,operation_receipt,
   repository_profile,repository_member,repository_reader,repository_gate,repository_window,
-  skill_publisher,skill_version,publication,verified_publisher,review_admin,private_skill,publication_review,
+  skill_publisher,skill_version,publication,verified_publisher,review_admin,authoring_admin,delegated_action,private_skill,publication_review,
   dataset_publisher,hosted_dataset,dataset_record,private_dataset,dataset_review,
   dataset_head,dataset_append_part,dataset_append_receipt,
   database_trial,database_query,pricing,database_entitlement,delivery,resource_cursor,offer,database_order,

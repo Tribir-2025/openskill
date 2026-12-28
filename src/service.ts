@@ -7,7 +7,7 @@ import {guestRead,inspectTrial,type GuestRead} from './datasets/guest.ts'
 import type {TrialTarget} from './rights/guest.ts'
 import { transaction,digest,requireThat,type Connection,type Pool } from './db.ts'
 import {offerStatus,type NativeMerchant} from './commerce/offer.ts'
-import {identify,taskOwner,type Owner} from './accounts/identity.ts'
+import {applicationId,identify,taskOwner,type Owner} from './accounts/identity.ts'
 import { resolve, search, catalogPage, isolateSkill, type Isolation, type CatalogQuery, type Selection, type Scope } from './registry/version.ts'
 import { grants, type GrantQuery } from './rights/discovery.ts'
 import { accept, authorized, eligible, type Intent, type Proof } from './rights/binding.ts'
@@ -42,12 +42,16 @@ export function service(pool:Pool, clock = Date.now, timing:TaskTiming={leaseMs:
   if (!Number.isSafeInteger(policy.leaseMs) || !Number.isSafeInteger(policy.lifetimeMs) ||
       policy.leaseMs<1 || policy.lifetimeMs<policy.leaseMs) throw Error('请核对工具租约与总期限')
   return {
-    // 无状态应用登录不建立资源关联，也不能复活用户已撤销的关联。
-    login({owner:{host,subject,owner_version},session,expires_at}:Member & {expires_at:number}) {
+    // 应用身份自动关联，linked 只报告已核实的独立账号关系，绝不恢复已撤销的权限。
+    login({owner:{host,subject,owner_version},session,expires_at,association}:Member & {
+      expires_at:number,association?:'application-v1'
+    }) {
       return resourceTransaction(pool,clock,expires_at,async db=>{
-        const {rows}=await db.query(`SELECT 1 FROM principal_link
-          WHERE host=$1 AND subject=$2 AND owner_version=$3 AND active=1 FOR SHARE`,[host,subject,owner_version])
-        return {id:digest(['openskill:app:v1',host,subject]),session,linked:rows.length===1,
+        const {rows:[link]}=await db.query(`SELECT owner_version,active FROM principal_link
+          WHERE host=$1 AND subject=$2 FOR SHARE`,[host,subject])
+        const linked=link?.active===1 && Number(link.owner_version)===owner_version
+        return {id:applicationId({host,subject,owner_version}),session,linked,
+          ...(association==='application-v1' && (!link || linked)?{association}:{}),
           permissions:['catalog:read','package:read'],expires_at}
       })
     },

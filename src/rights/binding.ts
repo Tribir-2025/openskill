@@ -1,7 +1,8 @@
+import {trialPolicy} from './guest.ts'
 import {requireMember} from './repository.ts'
 import {proofIssuer} from '../integration.ts'
 import { randomUUID } from 'node:crypto'
-import { identify, type Owner } from '../accounts/identity.ts'
+import { AccountRequired, identify, type Owner } from '../accounts/identity.ts'
 import { digest, requireThat, type Connection } from '../db.ts'
 import { once } from '../operations/receipt.ts'
 import { resolve, verify, type Selection } from '../registry/version.ts'
@@ -12,6 +13,27 @@ export type Binding = Restricted & {binding_id:string, task_id:string, author:st
   source_digest:string, manifest_digest:string, expires_at:number}
 
 async function checkGrant(db:Connection, principal:string, owner:Owner, selection:Restricted, task:string, version:string, now:()=>number) {
+  const {rows:[policy]}=await db.query(`SELECT g.principal_id,g.task_id,g.expires_at,f.source_digest FROM dataset_grant g
+    JOIN frozen_grant f ON f.grant_id=g.grant_id AND f.grant_version=g.grant_version
+    WHERE g.grant_id=$1 AND g.owner_version=-1 AND g.subject='guest-policy' AND g.invite_open=1 AND g.grant_version=1
+    AND g.revoked_at IS NULL AND g.action='read' AND g.host=$2 AND g.skill_id=$3 AND g.version=$4
+    AND g.database_id=$5 AND g.data_version=$6 AND g.channel=$7 AND g.purpose=$8 FOR SHARE`,
+    [selection.grant_id,owner.host,selection.skill_id,selection.version,selection.database_id,version,selection.channel,selection.purpose])
+  if(policy) {
+    requireThat(selection.grant_version===1 && selection.action==='read' && selection.app===owner.host &&
+      Number(policy.expires_at)>now(),'请重新核对公开授权')
+    const {manifest}=await resolve(db,selection)
+    const target={...selection,manifest_digest:digest(manifest)}
+    requireThat(policy.task_id===target.manifest_digest && policy.principal_id===trialPolicy(target) &&
+      manifest.datasets.some(d=>d.database_id===selection.database_id && d.data_version===version && d.source_digest===policy.source_digest && d.actions.includes('read')),
+      '请核对已批准的公开版本')
+    const args=[selection.skill_id,selection.database_id]
+    const {rows:[price]}=await db.query('SELECT amount FROM pricing WHERE skill_id=$1 AND database_id=$2 FOR SHARE',args)
+    const {rows:[gate]}=await db.query('SELECT mode FROM repository_gate WHERE skill_id=$1 AND database_id=$2 FOR SHARE',args)
+    requireThat((!price || Number(price.amount)===0) && (!gate || gate.mode==='open'),'请单独确认当前数据库授权')
+    return Number(policy.expires_at)
+  }
+  if(principal.startsWith('app:v1:'))throw new AccountRequired()
   const {rows:[grant]} = await db.query(`SELECT expires_at FROM dataset_grant WHERE grant_id=$1 AND principal_id=$2
     AND host=$3 AND skill_id=$4 AND version=$5 AND database_id=$6 AND data_version=$7 AND grant_version=$8
     AND purpose=$9 AND task_id=$10 AND action=$11 AND subject=$12 AND owner_version=$13 AND channel=$14 AND revoked_at IS NULL FOR SHARE`,
@@ -22,11 +44,12 @@ async function checkGrant(db:Connection, principal:string, owner:Owner, selectio
 }
 
 export async function accept(db:Connection, owner:Owner, request:Intent, now:()=>number) {
-  const principal = await identify(db,owner)
+  const principal = await identify(db,owner,true)
   const {digest:expected,...intent} = request
   requireThat(expected === digest(intent) && intent.owner_version === owner.owner_version &&
     intent.selections?.length && intent.task_id, '请重新确认受限来源及任务摘要',400)
-  return once(db,digest(['accept',owner.host,owner.subject]),intent.operation,expected,async () => {
+  const namespace=principal.startsWith('app:v1:')?'accept:application-v1':'accept'
+  return once(db,digest([namespace,owner.host,owner.subject]),intent.operation,expected,async () => {
     const bindings:Binding[] = []
     for (const s of intent.selections) {
       requireThat(s.app === owner.host, '请在已授权的应用中继续')
@@ -51,9 +74,10 @@ export async function accept(db:Connection, owner:Owner, request:Intent, now:()=
 }
 
 export async function authorized(db:Connection, owner:Owner, id:string, now:()=>number) {
-  const principal = await identify(db,owner)
+  const principal = await identify(db,owner,true)
   const {rows:[row]} = await db.query('SELECT frozen FROM binding WHERE binding_id=$1 AND principal_id=$2 AND owner_digest=$3',
     [id,principal,digest(owner)])
+  if(!row && principal.startsWith('app:v1:'))throw new AccountRequired()
   requireThat(row,'请重新授权本次任务')
   const binding:Binding = JSON.parse(String(row.frozen))
   await requireMember(db,binding.skill_id,principal)

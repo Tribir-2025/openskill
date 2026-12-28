@@ -72,6 +72,18 @@ node src/operations/preflight.ts web
 
 `/health` 用于检查进程是否存活，`/ready` 用于检查数据库及路由所需权限。预检成功后，还需在隔离环境验证登录、提审、授权读取、撤权和旧版本拒读。启用支付时另行核对下单、通知、结算及退款。
 
+## 代办管理员
+
+独立的 `admin` 角色默认无人持有。按升级步骤应用 `src/schema.sql` 和 `src/runtime-grants.sql`。由部署方在身份服务为指定管理员开放可选范围 `authoring:delegate`，令牌内省须提供匹配的多因素等级、最近五分钟内的认证时间和实际授权范围。用已核对的 OpenSkill 主体标识在 `authoring_admin` 登记，active 为 1 时生效，改为 0 即停止后续代办。运行账号没有授予管理员资格的权限。审核员登记独立，旧账号不自动升级。
+
+使用 [SkillPlus 管理员代办命令](.agents/skills/skillplus/references/share.md#管理员代办)。标准客户端将显式目标送往 `/v1/admin/owners/:owner/skills` 和 `/v1/admin/owners/:owner/datasets`，支持版本列表、单版读取和私有保存，题库另支持追加。操作记录在 `delegated_action`，与业务变更一起提交或回滚。排查时按 operator_id、owner_id 和 private_id 核对。不要将真实身份、凭据或记录提交到仓库。
+
+### 本机受信登记
+
+在独立实例的部署控制台使用建表账号和本地 PostgreSQL 套接字执行 `node src/accounts/enroll.ts < 已批准的登记文件`。PGHOST 指向专用套接字目录。普通服务账号没有登记权限。禁止将此命令接入 HTTP 或放入自动重启步骤。
+
+登记文件只留在部署端。要求 database、port、issuer 与当前实例一致。admin 和 author 各含身份服务的 subject 和同站 SkillPlus 登录回执 id。owner 含可信应用 host、已核实 subject 及当前 owner_version。完成授权核验后填 confirmed 为 true 和审批记录的 SHA-256 作为 evidence_digest。登记仅对两个不同主体生效，不改绑，不恢复已停用的管理员。完成后分别验证应用关联、代办权限和作者私库。
+
 ## 集成测试
 
 使用独立的一次性 PostgreSQL 测试实例，设置 `PGDATABASE=openskill_test` 并确认账号仅能访问测试环境。测试会建立角色和模式。带 `--clamd` 的命令还会检查真实扫描结果。

@@ -111,6 +111,14 @@ curl -fsS 'http://127.0.0.1:8780/v1/catalog?channel=public&app=web&purpose=learn
 
 Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工具时只接受 config.json 中指定的发布者，默认使用 OpenSkill。可用只读挂载提供本地设置。
 
+受信应用可用 SkillPlus 的 `Signer.sign` 在 `app_session` 票据内声明 `association: "application-v1"`，通过 `Client.login` 核对本次应用身份。确认时回执包含同名字段。按应用和稳定主体自动关联，无需注册独立账号。`linked` 仍仅代表独立账号已绑定。已有绑定失效、解绑或代次不符时不能自动恢复。应用身份不授予私有读写、发布、审批或购买权限。
+
+需要展示题库时，签名查询和续页使用 `access: "application-v2"`。沿用原验权，额外返回 `bank_name`（优先采用当前库版本的已审名称，未命名时用技能名与清单内题库序号，多范围再标注范围序号）和 `question_count`（仅本次授权范围题数）。两字段只用于展示，不随绑定提交，不交付原题。旧模式回包不变。SkillPlus Python 宿主透传原签名请求，个人 CLI 不使用该应用选库接口，无需更换客户端包。
+
+在服务端部署配置 `application.json` 的 `integration.datasetNames` 下按库号和数据版本维护名称，例如 `{"example-bank":{"v1":"分数比较和加法"}}`。仅填写可向该库获授权用户公开的单行名称，长度不超过 128。重启后签名选库和已授权技能资源目录使用相同的名称。名称不影响数据摘要、发布清单、授权或原题。新版本须独立核对，部署专属信息不提交到公开仓库。
+
+通过 `Client.grants` 在原查询及其签名摘要中包含 `access: "application-v1"`，续页保持同一模式。除本人的任务授权外，服务按应用、渠道、用途及当前获审版本返回已冻结的公开免费章节。仅这类条目有 `public_free: true`，只用于预选，提交时移除。范围受限、私有、收费或启用七天模式的库仍需独立授权。绑定和交付重新核对。旧调用参数、个人 CLI 以及公开目录行为不变。请先升级服务再启用新请求。
+
 开发与发布检查需要 Python 3.11+ 的标准库。每次推送和拉取请求都会运行 `node package-skillplus.ts --check`。检查对照已提交的技能源码、ZIP 和 SHA-256，验证客户端与服务端的目录、下载、宿主路径和绑定契约。发布时 `--release` 还会确认当前提交是远端 main。两个检查均只读。接口变更需同时完成整套测试和真实宿主联验。
 
 ## 仓库权限

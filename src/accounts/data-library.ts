@@ -5,7 +5,7 @@ import {containsSecret,secretPatterns} from '../registry/checks.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router} from '../routes.ts'
 import {permit,type Accounts} from './authorization.ts'
-import {after,createAccess,fields,page} from './authoring.ts'
+import {after,createAccess,fields,page,privateRoutes,independentReviewer} from './authoring.ts'
 
 type Row=Record<string,unknown>
 const missing='请在自己的数据库中选择已有版本'
@@ -123,13 +123,17 @@ async function validateDataset(owner:string,input:unknown) {
     '请移除凭据后再保存',400)
   return {database_id,data_version,source,archive}
 }
-export async function savePrivateDataset(db:Connection,owner:string,input:unknown,at:number) {
+export async function savePrivateDataset(db:Connection,owner:string,input:unknown,at:number,createOnly=false) {
   const {database_id,data_version,source,archive}=await validateDataset(owner,input)
   const {rows:[previous]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2 FOR UPDATE',[owner,database_id])
   const {rows:[added]}=await db.query(`INSERT INTO private_dataset(id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan)
     VALUES($1,$2,$3,$4,$5,$6,'pending',$7) ON CONFLICT DO NOTHING RETURNING id`,
     [randomUUID(),owner,database_id,data_version,source,archive,at])
-  if(added){
+  if(added && createOnly){
+    const {rows}=await db.query(`INSERT INTO dataset_head(owner_id,database_id,private_id) VALUES($1,$2,$3)
+      ON CONFLICT DO NOTHING RETURNING private_id`,[owner,database_id,String(added.id)])
+    requireThat(rows.length,'已有题库请在核对基线后追加',409)
+  }else if(added){
     await db.query(`INSERT INTO dataset_head(owner_id,database_id,private_id) VALUES($1,$2,$3)
       ON CONFLICT(owner_id,database_id) DO UPDATE SET private_id=excluded.private_id`,[owner,database_id,String(added.id)])
     if(previous)await db.query('DELETE FROM dataset_append_part WHERE base_id=$1',[String(previous.private_id)])
@@ -166,6 +170,7 @@ async function pending(db:Connection,id:string,reviewer:string) {
   requireThat(review,'此审核已处理，请刷新队列',409)
   const {rows:[row]}=await db.query('SELECT * FROM private_dataset WHERE id=$1 FOR UPDATE',[String(review.private_id)])
   requireThat(row && row.owner_id!==reviewer,'请由其他管理员审核')
+  await independentReviewer(db,String(row.id),reviewer)
   requireThat(review.review_digest===proof(row,id),'审核原件已变化，请重新提审',409)
   return {review,dataset:original(row),scan:{engine:row.engine,at:row.scanned_at,digest:row.scan_digest}}
 }
@@ -184,7 +189,7 @@ async function approve(db:Connection,data:Dataset,reviewer:string,input:unknown)
 }
 
 // 分片属于指定作者的某一份基线。只在完整合并通过后生成一份新的待扫描原件。
-async function append(db:Connection,owner:string,id:string,input:unknown,at:number) {
+async function append(db:Connection,owner:string,id:string,input:unknown,at:number,operator?:string) {
   const bad='请核对追加操作、基线与分片信息'
   const stale='当前版本已变化，请重新读取原库，核对后再追加'
   const busy='此版本已有不同的补充内容，请先恢复或取消原操作'
@@ -216,7 +221,7 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
     parts>0 && parts<=192 && typeof delta_digest==='string' && /^[a-f0-9]{64}$/.test(delta_digest) &&
     !containsSecret(data_version),bad,400)
   requireThat(base.database_id===database_id && base.source_digest===base_digest && base.data_version!==data_version,stale,409)
-  const key=digest(['append-v1',owner,id,base_digest,database_id,data_version,delta_digest,parts])
+  const key=digest([...(operator?['delegated-append-v1',operator]:['append-v1']),owner,id,base_digest,database_id,data_version,delta_digest,parts])
   if(action!=='part')requireThat(!Object.hasOwn(input,'records') && !Object.hasOwn(input,'index'),bad,400)
   // 老库只有一个版本时可直接承接。多个历史版本的先后关系不能从 UUID 推断。
   await db.query(`INSERT INTO dataset_head(owner_id,database_id,private_id)
@@ -281,24 +286,33 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
 
 export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
   const access=createAccess(pool,accounts,clock)
-  app.post('/v1/me/datasets/:id/append',access('dataset:write',async(db,u,r)=>{
+  const library=privateRoutes(app,access)
+  library('post','datasets/:id/append','dataset:write','dataset.append',async(db,u,r,operator)=>{
     permit(u,'dataset:read',clock)
-    return append(db,u.id,r.params.id,r.body,clock())
-  }))
-  app.post('/v1/me/datasets',access('dataset:write',(db,u,r)=>savePrivateDataset(db,u.id,r.body,clock())))
-  app.get('/v1/me/datasets',access('dataset:read',async(db,u,r)=>{
+    return append(db,u.id,r.params.id,r.body,clock(),operator)
+  })
+  library('post','datasets','dataset:write','dataset.save',async(db,u,r,operator)=>{
+    if(operator){
+      const input=r.body as Row
+      requireThat(label(input?.database_id) && label(input?.data_version),invalid,400)
+      const {rows}=await db.query('SELECT data_version FROM private_dataset WHERE owner_id=$1 AND database_id=$2',[u.id,String(input.database_id)])
+      requireThat(!rows.length || rows.some(v=>v.data_version===input.data_version),'已有题库请在核对基线后追加',409)
+    }
+    return savePrivateDataset(db,u.id,r.body,clock(),!!operator)
+  })
+  library('get','datasets','dataset:read','dataset.list',async(db,u,r)=>{
     const {rows}=await db.query(`SELECT id,database_id,data_version,source_digest,scan FROM private_dataset
       WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT 26`,[u.id,after(r.query)])
     return page(rows,summary)
-  }))
-  app.get('/v1/me/datasets/:id',access('dataset:read',async(db,u,r)=>{
+  })
+  library('get','datasets/:id','dataset:read','dataset.read',async(db,u,r)=>{
     const row=await mine(db,u.id,r.params.id)
     const {rows}=await db.query(`SELECT id,state,reason,decided_at FROM dataset_review
       WHERE private_id=$1 ORDER BY submitted_at DESC,id LIMIT 25`,[r.params.id])
     const {rows:[head]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2',[u.id,String(row.database_id)])
     const {rows:[batch]}=await db.query('SELECT operation FROM dataset_append_part WHERE base_id=$1 LIMIT 1',[r.params.id])
     return {...summary(row),dataset:original(row),reviews:rows,head_id:head?.private_id??null,pending_append:batch?.operation??null}
-  }))
+  })
   app.post('/v1/me/datasets/:id/submit',access('dataset:submit',async(db,u,r)=>{
     fields(r.body,['source_digest'])
     const row=await mine(db,u.id,r.params.id,true)
@@ -324,6 +338,7 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
   app.get('/v1/admin/dataset-reviews',access('review:decide',async(db,u,r)=>{
     const {rows}=await db.query(`SELECT a.id,a.submitted_at,d.database_id,d.data_version FROM dataset_review a
       JOIN private_dataset d ON d.id=a.private_id WHERE a.state='pending' AND d.owner_id<>$1 AND a.id>$2
+      AND NOT EXISTS (SELECT 1 FROM delegated_action x WHERE x.private_id=d.id AND x.operator_id=$1 AND x.action IN ('dataset.save','dataset.commit'))
       ORDER BY a.id LIMIT 26`,[u.id,after(r.query)])
     return page(rows,row=>row)
   }))

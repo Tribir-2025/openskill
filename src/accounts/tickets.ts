@@ -104,7 +104,9 @@ export function authentication(trust:Trust,clock=Date.now):Auth {
       const c=claims(request)
       requireThat(c.iss!=='openskill' && c.kind==='app_session' && c.exp-c.iat<=60 &&
         typeof c.session==='string' && /^[a-f0-9]{64}$/.test(c.session),mismatch)
-      return {owner:principal(c),session:c.session,expires_at:c.exp*1000}
+      requireThat(c.association===undefined || c.association==='application-v1',mismatch)
+      return {owner:principal(c),session:c.session,expires_at:c.exp*1000,
+        ...(c.association==='application-v1'?{association:'application-v1' as const}:{})}
     },
     async grants(request,input) {
       const c=claims(request)
