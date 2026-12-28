@@ -29,6 +29,50 @@ function optionalProfile(profile:Row) {
   return next
 }
 
+const matching=(row:Row,expected:Row)=>Object.entries(expected).every(([k,v])=>row?.[k]===v)
+
+async function accountSettings(call:(path:string)=>Promise<Row|undefined>,realm:string){
+  // 精简身份域可能没有默认的 basic 和 roles。仅向本人设置页传递已拥有的账号权限。
+  const consoles=await call('/clients?clientId=account-console'),consoleClient=consoles?.[0]
+  requireThat(Array.isArray(consoles) && consoles.length===1 && slug(consoleClient?.id) &&
+    matching(consoleClient,{clientId:'account-console',enabled:true,protocol:'openid-connect',publicClient:true,
+      fullScopeAllowed:false,standardFlowEnabled:true,rootUrl:'${authBaseUrl}'}) &&
+    Array.isArray(consoleClient.webOrigins) && !consoleClient.webOrigins.length &&
+    Array.isArray(consoleClient.redirectUris) && consoleClient.redirectUris.length===1 &&
+    consoleClient.redirectUris[0]==='/realms/'+realm+'/account/*',conflict)
+  const consolePath='/clients/'+consoleClient.id
+  const effective=await call(consolePath+'/evaluate-scopes/protocol-mappers')
+  requireThat(Array.isArray(effective) && effective.every(m=>typeof m?.protocolMapper==='string'),conflict)
+  // 实际映射可能继承自公共作用域，同类型也可能只传递其他客户端的角色。
+  const audience='oidc-audience-resolve-mapper',roles='oidc-usermodel-client-role-mapper'
+  const refs=effective.filter(m=>[audience,roles,'oidc-sub-mapper'].includes(m.protocolMapper))
+  requireThat(refs.some(m=>m.protocolMapper===audience),conflict)
+  const proofs:string[]=[]
+  for(const {mapperId,protocolMapper,containerId,containerType} of refs){
+    requireThat(slug(mapperId) && slug(containerId) && (containerType==='client-scope' ||
+      (containerType==='client' && containerId===consoleClient.id)),conflict)
+    const source=containerType==='client'?consolePath:'/client-scopes/'+containerId
+    const mapper=await call(source+'/protocol-mappers/models/'+mapperId),cfg=mapper?.config
+    requireThat(matching(mapper,{id:mapperId,protocol:'openid-connect',protocolMapper}) &&
+      cfg?.['access.token.claim']==='true',conflict)
+    if(protocolMapper===roles){
+      const client=cfg['usermodel.clientRoleMapping.clientId'],claim=cfg['claim.name']
+      requireThat(cfg.multivalued==='true' && cfg['jsonType.label']==='String' &&
+        !cfg['usermodel.clientRoleMapping.rolePrefix'] && (!client || client==='account') &&
+        (claim==='resource_access.${client_id}.roles' || (client==='account' && claim==='resource_access.account.roles')),conflict)
+    }
+    proofs.push(digest({source,mapperId,protocolMapper,cfg}))
+  }
+  const additions=[
+    {name:'sub',protocolMapper:'oidc-sub-mapper',config:{'access.token.claim':'true','introspection.token.claim':'true'}},
+    {name:'account client roles',protocolMapper:'oidc-usermodel-client-role-mapper',
+      config:{'usermodel.clientRoleMapping.clientId':'account',multivalued:'true','access.token.claim':'true',
+        'claim.name':'resource_access.account.roles','jsonType.label':'String','id.token.claim':'false',
+        'userinfo.token.claim':'false','introspection.token.claim':'false'}}
+  ].filter(m=>!refs.some(ref=>ref.protocolMapper===m.protocolMapper))
+  return {consolePath,additions,proofs:proofs.sort()}
+}
+
 export async function configureLogin(site:Site,input:Input,send:typeof fetch=fetch){
   const service=address(site.issuer),b=site.broker
   const realm=/^(.*)\/realms\/([^/]+)$/.exec(service.pathname)
@@ -55,10 +99,10 @@ export async function configureLogin(site:Site,input:Input,send:typeof fetch=fet
     pkceEnabled:'true',pkceMethod:'S256',syncMode:'IMPORT',loginHint:'false',passMaxAge:'false'}
   const idp={alias:b.alias,displayName:b.displayName,providerId:'oidc',trustEmail:false,storeToken:false,
     linkOnly:false,firstBrokerLoginFlowAlias:flow}
-  const matching=(row:Row,expected:Row)=>Object.entries(expected).every(([k,v])=>row?.[k]===v)
   const current=await call(''),profile=await call('/users/profile')
   requireThat(current?.realm===realm[2] && current.loginWithEmailAllowed && !current.duplicateEmailsAllowed &&
     profile && Array.isArray(profile.attributes),conflict)
+  const {consolePath,additions,proofs}=await accountSettings(call,realm[2])
   const next=optionalProfile(profile)
   const changeProfile=digest(profile)!==digest(next)
   const definition={alias:flow,description:'OpenSkill external login v1',providerId:'basic-flow',topLevel:true,builtIn:false}
@@ -76,16 +120,19 @@ export async function configureLogin(site:Site,input:Input,send:typeof fetch=fet
     !prior.postBrokerLoginFlowAlias && mappers && (mappers.length===0 || (mappers.length===1 &&
     mappers[0].identityProviderMapper===username.identityProviderMapper && matching(mappers[0].config,username.config)))),conflict)
   const changeUsername=current.registrationEmailAsUsername===true
-  const ready=!!prior?.enabled && step?.requirement==='REQUIRED' && mappers?.length===1 &&
+  const loginReady=!!prior?.enabled && step?.requirement==='REQUIRED' && mappers?.length===1 &&
     !changeProfile && !changeUsername
-  const plan={callback:site.issuer+'/broker/'+b.alias+'/endpoint',changeUsername,changeProfile,ready,
-    digest:digest({site,profile,current:[current.registrationEmailAsUsername,current.browserFlow,current.registrationAllowed],
+  const plan={callback:site.issuer+'/broker/'+b.alias+'/endpoint',changeUsername,changeProfile,
+    accountMappers:additions.map(m=>m.name),ready:loginReady && !additions.length,
+    digest:digest({site,profile,consolePath,proofs,additions,current:[current.registrationEmailAsUsername,current.browserFlow,current.registrationAllowed],
       flow:flowRow?.id,steps,provider:prior?.internalId,enabled:prior?.enabled,mappers})}
   if(input.apply===undefined)return plan
   requireThat(input.apply===plan.digest,'配置已经变化，请重新预览并确认')
-  if(ready)return plan
-  requireThat(!prior?.enabled && typeof input.client_secret==='string' &&
-    /^[a-zA-Z0-9._-]{32,256}$/.test(input.client_secret),invalid)
+  if(plan.ready)return plan
+  requireThat(loginReady || (!prior?.enabled && typeof input.client_secret==='string' &&
+    /^[a-zA-Z0-9._-]{32,256}$/.test(input.client_secret)),invalid)
+  for(const mapper of additions)await call(consolePath+'/protocol-mappers/models',{protocol:'openid-connect',...mapper})
+  if(loginReady)return verify()
   if(!flowRow)await call(flows,definition)
   if(!step)await call(actions+'/execution',{provider})
   const actual=await call(actions)
@@ -98,9 +145,13 @@ export async function configureLogin(site:Site,input:Input,send:typeof fetch=fet
   if(changeUsername)await call('',{registrationEmailAsUsername:false},'PUT')
   if(changeProfile)await call('/users/profile',next,'PUT')
   await call(path,{...settings,enabled:true},'PUT')
-  const verified=await configureLogin(site,{admin_token:input.admin_token},send)
-  requireThat(verified.ready,conflict)
-  return verified
+  return verify()
+
+  async function verify(){
+    const verified=await configureLogin(site,{admin_token:input.admin_token},send)
+    requireThat(verified.ready,conflict)
+    return verified
+  }
 }
 
 if(import.meta.main){

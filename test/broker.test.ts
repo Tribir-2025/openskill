@@ -11,6 +11,13 @@ function realm(){
   const config={realm:'demo',registrationEmailAsUsername:true,loginWithEmailAllowed:true,
     verifyEmail:true,duplicateEmailsAllowed:false,registrationAllowed:true,browserFlow:'original'}
   const flows:any[]=[],steps:any[]=[],providers:any[]=[],mappers:any[]=[],writes:string[]=[]
+  const consoleClient={clientId:'account-console',id:'account-id',enabled:true,publicClient:true,
+    protocol:'openid-connect',fullScopeAllowed:false,standardFlowEnabled:true,rootUrl:'${authBaseUrl}',
+    redirectUris:['/realms/demo/account/*'],webOrigins:[] as string[]}
+  const effective:any[]=['oidc-audience-resolve-mapper','oidc-sub-mapper','oidc-usermodel-client-role-mapper']
+    .map((protocolMapper,i)=>({id:'mapping-'+i,protocol:'openid-connect',protocolMapper,
+      containerId:'scope-'+i,containerType:'client-scope',config:{'access.token.claim':'true',
+        ...(i===2?{multivalued:'true','jsonType.label':'String','claim.name':'resource_access.${client_id}.roles'}:{})}}))
   const call:typeof fetch=async (address,options={})=>{
     const prefix='https://id.example/identity/admin/realms/demo'
     assert.ok(String(address).startsWith(prefix))
@@ -21,6 +28,14 @@ function realm(){
     const body=options.body?JSON.parse(String(options.body)):null
     if(method==='GET'){
       if(!path)return Response.json(config)
+      if(path==='/clients?clientId=account-console')return Response.json([consoleClient])
+      if(path==='/clients/account-id/evaluate-scopes/protocol-mappers')return Response.json(
+        effective.map(({id,containerId,containerType,protocolMapper})=>({mapperId:id,containerId,containerType,protocolMapper})))
+      if(path.includes('/protocol-mappers/models/')){
+        const mapper=effective.find(m=>path===(m.containerType==='client'?'/clients/':'/client-scopes/')+
+          m.containerId+'/protocol-mappers/models/'+m.id)
+        return mapper?Response.json(mapper):new Response(null,{status:404})
+      }
       if(path==='/users/profile')return Response.json(profile)
       if(path==='/authentication/flows')return Response.json(flows)
       if(path.endsWith('/executions'))return Response.json(steps)
@@ -30,6 +45,8 @@ function realm(){
     }
     writes.push(method+' '+path)
     if(!path)Object.assign(config,body)
+    else if(path==='/clients/account-id/protocol-mappers/models')effective.push({
+      ...body,id:'added-'+effective.length,containerType:'client',containerId:'account-id'})
     else if(path==='/users/profile')Object.assign(profile,body)
     else if(path==='/authentication/flows')flows.push(body)
     else if(path.endsWith('/execution'))steps.push({id:'one',providerId:body.provider,requirement:'DISABLED'})
@@ -40,7 +57,7 @@ function realm(){
     else throw Error('未知请求')
     return new Response(null,{status:204})
   }
-  return {call,writes,config,profile,flows,steps,providers,mappers}
+  return {call,writes,config,profile,flows,steps,providers,mappers,consoleClient,effective}
 }
 
 test('先预览再确认，保留邮箱登录和原多因素流程，授权只取独立主体且重复运行无副作用',async()=>{
@@ -48,6 +65,7 @@ test('先预览再确认，保留邮箱登录和原多因素流程，授权只�
   const plan=await configureLogin(site,approval,r.call)
   assert.equal(plan.ready,false)
   assert.equal(plan.changeProfile,true)
+  assert.deepEqual(plan.accountMappers,[])
   assert.equal(plan.callback,site.issuer+'/broker/app/endpoint')
   assert.equal(r.writes.length,0)
   assert.ok(!JSON.stringify(plan).includes(approval.admin_token) && !JSON.stringify(plan).includes(approval.client_secret))
@@ -118,6 +136,89 @@ test('配置中断后仅继续已核对的停用入口，重试不重复创建�
   const replacement='r'.repeat(40)
   assert.ok((await configureLogin(site,{...approval,client_secret:replacement,apply:rotation.digest},r.call)).ready)
   assert.equal(r.providers[0].config.clientSecret,replacement)
+})
+
+test('精简身份域缺少个人设置所需的主体与角色，预览后只补账号客户端，不赋予用户新权限',async()=>{
+  const r=realm()
+  r.effective.splice(1)
+  const plan=await configureLogin(site,approval,r.call)
+  assert.deepEqual(plan.accountMappers,['sub','account client roles'])
+  assert.equal(r.writes.length,0)
+  const updated=await configureLogin(site,{...approval,apply:plan.digest},r.call)
+  assert.equal(updated.ready,true)
+  assert.deepEqual(updated.accountMappers,[])
+  const roles=r.effective[2].config
+  assert.equal(roles['usermodel.clientRoleMapping.clientId'],'account')
+  assert.equal(roles['claim.name'],'resource_access.account.roles')
+  assert.equal(roles['access.token.claim'],'true')
+  assert.equal(roles['id.token.claim'],'false')
+  assert.equal(roles['userinfo.token.claim'],'false')
+  assert.deepEqual(r.writes.filter(v=>v.includes('/clients')||v.includes('/roles')||v.includes('/users/role')),
+    Array(2).fill('POST /clients/account-id/protocol-mappers/models'))
+  const existing=r.writes.length
+  r.effective.pop()
+  const repair=await configureLogin(site,approval,r.call)
+  assert.equal(repair.ready,false)
+  assert.deepEqual(repair.accountMappers,['account client roles'])
+  assert.ok((await configureLogin(site,{admin_token:approval.admin_token,apply:repair.digest},r.call)).ready)
+  assert.deepEqual(r.writes.slice(existing),['POST /clients/account-id/protocol-mappers/models'])
+})
+
+test('控制台回调、来源、有效映射或授权范围变化，旧确认不得写入',async()=>{
+  const r=realm()
+  const plan=await configureLogin(site,approval,r.call)
+  r.effective.splice(1)
+  await assert.rejects(configureLogin(site,{...approval,apply:plan.digest},r.call))
+  for(const patch of [{fullScopeAllowed:true},{redirectUris:['https://other.example/*']},
+    {webOrigins:['*']},{id:'../another'},{publicClient:false},{enabled:false},{rootUrl:'https://other.example'}]){
+    const original={...r.consoleClient}
+    Object.assign(r.consoleClient,patch)
+    await assert.rejects(configureLogin(site,approval,r.call))
+    Object.assign(r.consoleClient,original)
+  }
+  r.effective.splice(0)
+  await assert.rejects(configureLogin(site,approval,r.call))
+  assert.equal(r.writes.length,0)
+})
+
+test('按来源核验实际访问令牌，不把同类型的无效映射认作可用配置',async()=>{
+  for(const [idx,patch] of [
+    [0,{'access.token.claim':'false'}],[1,{'access.token.claim':'false'}],
+    [2,{'usermodel.clientRoleMapping.clientId':'other'}],[2,{'claim.name':'other'}],
+    [2,{'claim.name':'resource_access.account.roles'}],[2,{multivalued:'false'}]
+  ] as const){
+    const r=realm()
+    Object.assign(r.effective[idx].config,patch)
+    await assert.rejects(configureLogin(site,approval,r.call))
+    assert.equal(r.writes.length,0)
+  }
+  const r=realm()
+  const first=await configureLogin(site,approval,r.call)
+  r.effective[2].config['introspection.token.claim']='true'
+  await assert.rejects(configureLogin(site,{...approval,apply:first.digest},r.call))
+  r.effective[2].containerId='../unrelated'
+  await assert.rejects(configureLogin(site,approval,r.call))
+  assert.equal(r.writes.length,0)
+})
+
+test('补第二个映射中断后重新预览，只补缺失的一项，已有入口和密钥保留',async()=>{
+  const r=realm()
+  const plan=await configureLogin(site,approval,r.call)
+  await configureLogin(site,{...approval,apply:plan.digest},r.call)
+  r.effective.splice(1)
+  r.writes.length=0
+  const previous=structuredClone(r.providers)
+  const first=await configureLogin(site,approval,r.call)
+  const interrupt:typeof fetch=(url,opts)=>opts?.method==='POST'&&String(opts.body).includes('account client roles')?
+    Promise.resolve(new Response(null,{status:503})):r.call(url,opts)
+  await assert.rejects(configureLogin(site,{...approval,apply:first.digest},interrupt))
+  assert.equal(r.writes.length,1)
+  await assert.rejects(configureLogin(site,{...approval,apply:first.digest},r.call))
+  const resumed=await configureLogin(site,approval,r.call)
+  assert.deepEqual(resumed.accountMappers,['account client roles'])
+  assert.ok((await configureLogin(site,{...approval,apply:resumed.digest},r.call)).ready)
+  assert.deepEqual(r.providers,previous)
+  assert.equal(r.writes.length,2)
 })
 
 test('部署配置缺失、身份服务异常、资料约束不明确时中止，不暴露身份服务响应',async()=>{
