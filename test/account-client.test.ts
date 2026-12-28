@@ -101,6 +101,8 @@ test('游客本地拦截所有上传和提审，返回当前服务登录链接�
     await assert.rejects(run([...args,'--origin',origin],send),error=>{
       assert.ok(error instanceof AccountError)
       assert.match(error.message,/注册或登录/)
+      assert.match(error.message,/受信应用.*无需.*注册/)
+      assert.match(error.message,/已有.*原账号.*关联/)
       assert.ok(error.message.includes(origin+'/login'))
       assert.match(error.message,/如未开放.*联系管理员.*下载/)
       assert.match(error.message,/返回 Agent/)
@@ -194,6 +196,34 @@ test('取回接近上传上限的本人数据时允许包含额外审核信息',
     {origin,access_token:'author'})
   await assert.rejects(unsafe.data(id),/凭据/)
 })
+test('设备码申请被拒时按原因指引，不展示服务端原文、不轮询或降低申请权限',async()=>{
+  for(const [status,error,hint] of [
+    [400,'invalid_scope',/管理员.*授权范围/],
+    [401,'invalid_client',/管理员.*客户端/],
+    [400,'unauthorized_client',/管理员.*客户端/],
+    [400,'invalid_request',/管理员.*设备授权/],
+    [429,'slow_down',/稍后重试/],
+    [503,'temporarily_unavailable',/稍后重试/],
+    [403,'opaque-example',/管理员.*设备授权/],
+    [200,'invalid_scope',/管理员.*授权范围/]
+  ] as const){
+    const calls:string[]=[]
+    const send:typeof fetch=async url=>{
+      calls.push(String(url))
+      if(String(url)===origin+'/v1/account/login')return Response.json({issuer,client_id:'skillplus',login_url:origin+'/login'})
+      return Response.json({error,error_description:'private-detail',user_code:'TEST',device_code:'private-code',
+        verification_uri:issuer+'/device',expires_in:60},{status})
+    }
+    await assert.rejects(deviceLogin(origin,send,()=>assert.fail('不应展示设备码'),async()=>assert.fail('不应轮询'),true,true),e=>{
+      assert.ok(e instanceof AccountError)
+      assert.match(e.message,hint)
+      assert.doesNotMatch(e.message,/验证码|核对设备授权地址|private-|opaque-|TEST|https?:|invalid_|unauthorized_/)
+      return true
+    })
+    assert.deepEqual(calls,[origin+'/v1/account/login',issuer+'/protocol/openid-connect/auth/device'])
+  }
+})
+
 test('设备授权只展示核验地址和用户码，遵循轮询减速，拒绝跳转到仿冒网址',async()=>{
   const output:string[]=[],delays:number[]=[]
   let polls=0,evil=false
@@ -220,7 +250,8 @@ test('设备授权只展示核验地址和用户码，遵循轮询减速，拒�
   assert.equal(credentials.access_token,'test-data')
   assert.deepEqual(Object.keys(credentials).sort(),['access_token','origin'])
   assert.ok(output.join('').includes(issuer+'/device') && output.join('').includes('ABCD-EFGH'))
-  assert.doesNotMatch(output.join(''),/private-code|test-data|discard/)
+  assert.doesNotMatch(output.join(''),/private-code|test-data|discard|如无账号请先注册/)
+  assert.match(output.join(''),/受信应用.*无需.*注册/)
   evil=true
   await assert.rejects(login(),/授权地址/)
   assert.equal(polls,3)
@@ -368,6 +399,7 @@ test('游客过期只给可信的注册登录与回原应用确认价格指引�
         assert.ok(error.includes(origin+'/login'))
         assert.match(error,/注册.*登录/)
         assert.match(error,/第三方账号/)
+        assert.match(error,/受信应用.*无需.*注册/)
         assert.match(error,/不.*合并/)
         assert.match(error,/原应用.*(价格|报价)/)
       }else{

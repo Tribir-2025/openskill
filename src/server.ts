@@ -60,7 +60,7 @@ export function buildApp(pool:RuntimePool,trust:Trust,clock=Date.now,https?:{key
   const loginUrl=account ? account.audience+'/login':undefined
   function instructions(reason:string,path='') {
     if(!loginUrl)return reason+' 本站尚未开放注册或登录，请联系管理员开通。游客仍可免费查找、下载和安装公开技能。'
-    const start=reason+' 登录网址 '+loginUrl+' 。新用户选择“注册”并完成验证，已有账号直接登录。若页面提供“使用第三方账号登录”，也可以选择该入口完成授权。'
+    const start=reason+' 登录网址 '+loginUrl+' 。新用户可从受信应用入口授权登录，无需重复注册，也可在本站注册。已有账号请先登录原账号，在账号页关联其他登录方式。'
     const end='请勿在对话中发送验证码、密码或令牌。'
     if(path.startsWith('/v1/admin/owners/'))
       return start+'请用有代办权限的账号在 SkillPlus 完成多因素验证。'+end

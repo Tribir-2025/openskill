@@ -101,6 +101,108 @@ test('管理员代作者创建与读取题库且不能代提审',async t=>{
   assert.equal((await req('admin',path)).status,403)
 })
 
+const bankPath='admin/owners/'+target+'/datasets'
+const baseBank={database_id:'fractions',data_version:'1',author:target,
+  records:[{uid:'one',scope:'unit',content:'比较两个分数的大小。'}]}
+function hosted(sqlite:ReturnType<typeof database>['sqlite'],bank:typeof baseBank){
+  sqlite.prepare('INSERT INTO hosted_dataset(database_id,data_version,author,source_digest,record_count) VALUES (?,?,?,?,?)')
+    .run(bank.database_id,bank.data_version,bank.author,digest(bank),bank.records.length)
+}
+function batch(base:typeof baseBank,version:string){
+  const records=[{uid:'extra-'+version,scope:'unit',content:'将分数化为最简分数。'}]
+  const meta={database_id:base.database_id,data_version:version,base_digest:digest(base),delta_digest:digest(records),parts:1}
+  return {meta,part:{...meta,action:'part',index:0,records}}
+}
+
+test('代办新建不能占用他人库号或用托管版本补建缺失的私库，个人草稿保持独立',async t=>{
+  const {app,sqlite,req}=setup();t.after(()=>app.close())
+  sqlite.prepare('INSERT INTO dataset_publisher(database_id,author) VALUES (?,?)').run('reserved',other)
+  hosted(sqlite,{...baseBank,database_id:'historical',author:other})
+  hosted(sqlite,baseBank)
+  for(const database_id of ['reserved','historical',baseBank.database_id]){
+    const result=await req('admin',bankPath,{...baseBank,database_id})
+    assert.equal(result.status,409,database_id)
+    assert.ok(!JSON.stringify(result.data).includes(other))
+  }
+  assert.deepEqual((await req('author','me/datasets')).data.items,[])
+  assert.equal((await req('author','me/datasets',{...baseBank,database_id:'reserved'})).status,200)
+})
+
+test('同作者同版本的私库原件摘要与托管版不符时不能代办追加',async t=>{
+  const {app,sqlite,req}=setup();t.after(()=>app.close())
+  const saved=await req('author','me/datasets',baseBank)
+  hosted(sqlite,{...baseBank,records:[{...baseBank.records[0],content:'计算两个分数的差。'}]})
+  const path=bankPath+'/'+saved.data.id
+  const {meta,part}=batch(baseBank,'2')
+  for(const action of [{...meta,action:'status'},part])
+    assert.equal((await req('admin',path+'/append',action)).status,409)
+  const read=await req('admin',path)
+  assert.equal(read.data.pending_append,null)
+  assert.deepEqual(read.data.dataset,baseBank)
+  assert.equal((await req('author','me/datasets/'+saved.data.id+'/append',{...meta,action:'status'})).status,200)
+})
+
+test('旧版本相符也不能掩盖另一版的摘要冲突，更新私库头后仍须核对历史',async t=>{
+  const {app,sqlite,req}=setup();t.after(()=>app.close())
+  await req('author','me/datasets',baseBank)
+  hosted(sqlite,baseBank)
+  const second={...baseBank,data_version:'2'}
+  const saved=await req('author','me/datasets',second)
+  const path=bankPath+'/'+saved.data.id+'/append'
+  const next=batch(second,'3')
+  assert.equal((await req('admin',path,next.part)).status,200)
+  hosted(sqlite,{...second,records:[{...baseBank.records[0],content:'计算两个分数的和。'}]})
+  assert.equal((await req('admin',path,{...next.meta,action:'commit'})).status,409)
+  assert.equal((await req('admin',path,{...next.meta,action:'cancel'})).status,200)
+  const third={...baseBank,data_version:'3'}
+  const head=await req('author','me/datasets',third)
+  assert.equal(head.status,200)
+  assert.equal((await req('admin',bankPath+'/'+head.data.id+'/append',batch(third,'4').part)).status,409)
+  assert.deepEqual((await req('admin',bankPath+'/'+saved.data.id)).data.dataset,second)
+})
+
+test('代办追加不能占用仅存于托管库的版本号，未占用的新版本仍可追加',async t=>{
+  const {app,sqlite,req}=setup();t.after(()=>app.close())
+  const saved=await req('admin',bankPath,baseBank)
+  const path=bankPath+'/'+saved.data.id+'/append'
+  hosted(sqlite,baseBank)
+  const next=batch(baseBank,'2')
+  assert.equal((await req('admin',path,next.part)).status,200)
+  hosted(sqlite,{...baseBank,data_version:'2'})
+  assert.equal((await req('admin',path,{...next.meta,action:'commit'})).status,409)
+  assert.equal((await req('admin',path,{...next.meta,action:'cancel'})).status,200)
+  assert.equal((await req('admin',path,{...next.meta,action:'status'})).status,409)
+  const unused=batch(baseBank,'3')
+  assert.equal((await req('admin',path,unused.part)).status,200)
+  const done=await req('admin',path,{...unused.meta,action:'commit'})
+  assert.equal(done.status,200)
+  assert.equal(done.data.saved.data_version,'3')
+})
+
+test('匹配托管基线后可连续代办，分片期间发现混合归属须拒绝提交并保留取消和成功回执',async t=>{
+  const {app,sqlite,req}=setup();t.after(()=>app.close())
+  const saved=await req('admin',bankPath,baseBank)
+  const path=bankPath+'/'+saved.data.id+'/append'
+  sqlite.prepare('INSERT INTO dataset_publisher(database_id,author) VALUES (?,?)').run(baseBank.database_id,target)
+  hosted(sqlite,baseBank)
+  const first=batch(baseBank,'2')
+  assert.equal((await req('admin',path,first.part)).status,200)
+  const commit={...first.meta,action:'commit'}
+  const done=await req('admin',path,commit)
+  assert.equal(done.status,200)
+  const head=bankPath+'/'+done.data.saved.id
+  const updated={...baseBank,data_version:'2',records:[...baseBank.records,...first.part.records]}
+  const next=batch(updated,'3')
+  assert.equal((await req('admin',head+'/append',next.part)).status,200)
+  hosted(sqlite,{...baseBank,data_version:'legacy',author:other})
+  assert.equal((await req('admin',head+'/append',{...next.meta,action:'commit'})).status,409)
+  assert.equal((await req('admin',head+'/append',{...next.meta,action:'cancel'})).status,200)
+  assert.equal((await req('admin',bankPath,baseBank)).data.id,saved.data.id)
+  assert.deepEqual((await req('admin',path,commit)).data,done.data)
+  assert.deepEqual((await req('admin',head)).data.dataset,updated)
+  assert.equal((await req('author','me/datasets')).data.items.length,2)
+})
+
 test('代办版本保留原作者提审权，经办人切换到审核端也不能自审',async t=>{
   const {app,sqlite,req,scan}=setup();t.after(()=>app.close())
   for(const id of [actor,identity(issuer,'synthetic-reviewer')])

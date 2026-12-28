@@ -23,11 +23,12 @@ function url(value:string) {
   return parsed
 }
 const unavailable='请联系管理员确认本站是否已开通注册和登录。你仍可下载公开技能。'
+const appLogin='若登录页提供受信应用入口，可用该应用账号授权登录，无需另行注册 OpenSkill。已有本站账号请先登录原账号，在账号页关联其他登录方式。'
 export function guide(origin:string,datasets=false) {
   const action=datasets?'登录 OpenSkill 并授权数据库':'登录 OpenSkill'
   check(url(origin).origin===origin)
   return '请注册或登录 OpenSkill 后再试。\n登录网址 '+origin+'/login\n'
-    +'1. 先查看本站是否开放注册或登录。如未开放，请联系管理员，你仍可下载公开技能。已开放时，新用户选择“注册”并完成验证，已有账号直接登录。\n'
+    +'1. '+appLogin+'也可用本站账号登录或注册。如未开放，请联系管理员，你仍可下载公开技能。\n'
     +'2. 返回 Agent，发送“'+action+'”，在浏览器核对设备码和授权范围。\n'
     +'3. 选择本次个人会话，或在本人终端带 --profile 重新发起刚才的操作。请勿在对话中发送验证码、密码或令牌。'
 }
@@ -91,6 +92,8 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       check(Buffer.byteLength(JSON.stringify(metadata))<=256*1024 &&
         Buffer.byteLength(JSON.stringify(dataset??null))<=32*1024*1024,'数据集或审核信息超出限制')
     }
+    if(owner && body && originalPath.startsWith('/me/datasets') && status===409)
+      throw new AccountError('请核对目标作者、库号、托管原件和私库版本。追加时还需核对分片和题号，确认一致后用原操作重试。')
     if(path.endsWith('/append') && status===409)throw new AccountError('基线版本、分片或题号冲突。请核对当前版本与原增量，必要时取消原操作。')
     if(path.endsWith('/append') && status===413)throw new AccountError('合并后最多 65536 条，结构化题库上限 32 MiB，普通数据上限 256 KiB。')
     if(trial && status===403){
@@ -98,7 +101,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       const reason='本库的 7 天游客试用已到期，游客不能继续读取或付款。'
       if(data.login_url!==origin+'/login')throw new AccountError(reason+unavailable)
       throw new AccountError(reason+'\n请注册或登录 OpenSkill。登录网址 '+origin+'/login\n'+
-        '1. 新用户选择“注册”并完成验证，已有账号直接登录。也可选择用第三方账号授权登录 OpenSkill。两个账号独立，登录不会合并。\n'+
+        '1. '+appLogin+'第三方账号与已有本站账号不会自动合并。也可直接用本站账号登录或注册。\n'+
         '2. 返回原应用重新授权，联系作者。如需购买，核对数据库和最新价格，由本人确认是否购买。请勿在对话中发送验证码、密码或令牌。')
     }
     if(trial && (status===404 || status===409))
@@ -307,13 +310,22 @@ export async function deviceLogin(origin:string,send:typeof fetch,display:(text:
   const scope='library:read library:write'+(admin?' authoring:delegate':' publication:submit')+
     (datasets?' dataset:read dataset:write'+(admin?'':' dataset:submit'):'')
   const result=await post('auth/device',{scope})
+  if(result.status!==200 || Object.hasOwn(result.data,'error')){
+    const {error}=result.data
+    if(error==='invalid_scope')throw new AccountError('未取得设备码。请联系管理员核对 SkillPlus 本次申请的授权范围。')
+    if(error==='invalid_client' || error==='unauthorized_client')
+      throw new AccountError('未取得设备码。请联系管理员核对 SkillPlus 客户端配置并确认已开启设备授权。')
+    if(result.status===429 || result.status>=500 || error==='temporarily_unavailable' || error==='slow_down')
+      throw new AccountError('暂未取得设备码，请稍后重试登录。')
+    throw new AccountError('未取得设备码。请联系管理员核对 SkillPlus 设备授权配置。')
+  }
   const {user_code,verification_uri,device_code,expires_in,interval=5}=result.data
-  check(result.status===200 && typeof verification_uri==='string' &&
+  check(typeof verification_uri==='string' && URL.canParse(verification_uri) &&
     url(verification_uri).origin===url(issuer).origin && typeof user_code==='string' &&
     /^[a-zA-Z0-9-]{4,32}$/.test(user_code) && typeof device_code==='string' && device_code.length>0 &&
     Number.isSafeInteger(interval) && interval>0 && Number.isSafeInteger(expires_in) && expires_in>0,
-    '请核对设备授权地址和验证码')
-  display('请打开 '+verification_uri+' 。如无账号请先注册。仅为你发起的登录输入 '+user_code+
+    '设备授权地址或登录信息异常，请联系管理员核对设备授权配置。')
+  display('请打开 '+verification_uri+' 。'+(admin?'请使用管理员账号登录。':appLogin)+'仅为你发起的登录输入 '+user_code+
     ' ，核对 SkillPlus 的技能'+(datasets?'和数据库':'')+
     (admin?'私库代办读写权限，完成多因素验证后授权。':'私库读写和提审权限后授权。')+'完成后返回 Agent。')
   const until=Date.now()+Math.min(900,expires_in)*1000

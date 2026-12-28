@@ -61,3 +61,19 @@ test('委托数据必须由目标作者持有',async()=>{
   await api.saveData({author:owner,records:[]})
   assert.equal(mock.paths.at(-1),'/v1/admin/owners/'+owner+'/datasets')
 })
+test('代办数据库写入冲突提示核对原件，保留普通追加指引并隐藏上游回复',async()=>{
+  const mock=endpoint(['authoring:delegate','dataset:read','dataset:write'])
+  const send:typeof fetch=async (url,options)=>String(url).endsWith('/account')?mock.fetcher(url,options):
+    Response.json({message:'private-reason'},{status:409})
+  const delegated=session(origin,send,credentials,owner)
+  const delta={database_id:'test',data_version:'2',author:owner,records:[{uid:'one',scope:'unit',content:'example'}]}
+  const append=(api:ReturnType<typeof session>,author:string)=>api.appendData('00000000-0000-4000-8000-000000000000','a'.repeat(64),{...delta,author})
+  for(const action of [()=>delegated.saveData(delta),()=>append(delegated,owner)]){
+    await assert.rejects(action(),e=>{
+      assert.match(String(e),/目标作者.*库号.*原件.*版本/)
+      assert.doesNotMatch(String(e),/private-reason/)
+      return true
+    })
+  }
+  await assert.rejects(append(session(origin,send,credentials),admin),/基线版本、分片或题号冲突/)
+})
