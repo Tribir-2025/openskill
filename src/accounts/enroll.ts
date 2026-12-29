@@ -7,6 +7,7 @@ import {once} from '../operations/receipt.ts'
 import {linkInTransaction} from '../rights/administration.ts'
 import type {Owner} from './identity.ts'
 import type {Trust} from './tickets.ts'
+import {localSource,type FrozenSource} from './frozen.ts'
 import {registerArchive,type ArchiveApproval} from './archive.ts'
 
 type Principal={subject:string,id:string}
@@ -17,9 +18,10 @@ type Approval={issuer:string,confirmed:boolean,evidence_digest:string} & (
 )
 
 export function enroll(pool:Pool,issuer:string,approval:Approval):Promise<{linked:boolean,registered:boolean,receipt:string}>
-export function enroll(pool:Pool,issuer:string,approval:ArchiveApproval,trust:Trust):ReturnType<typeof registerArchive>
-export async function enroll(pool:Pool,issuer:string,approval:Approval|ArchiveApproval,trust?:Trust){
-  if(approval.mode==='archive-v1'||approval.mode==='archive-receipts-v1')return registerArchive(pool,issuer,structuredClone(approval),trust)
+export function enroll(pool:Pool,issuer:string,approval:ArchiveApproval,trust:Trust,snapshot?:FrozenSource):ReturnType<typeof registerArchive>
+export async function enroll(pool:Pool,issuer:string,approval:Approval|ArchiveApproval,trust?:Trust,snapshot?:FrozenSource){
+  if(approval.mode==='archive-v1'||approval.mode==='archive-receipts-v1'||approval.mode==='archive-frozen-v1')
+    return registerArchive(pool,issuer,structuredClone(approval),trust,snapshot)
   const {mode,owner,admin,author,confirmed,evidence_digest}=structuredClone(approval)
   const valid=(p?:Principal)=>typeof p?.subject==='string' && !!p.subject.trim() &&
     p.subject===p.subject.trim() && !/[\x00-\x1f\x7f]/.test(p.subject) && p.subject.length<=512 &&
@@ -52,7 +54,10 @@ if(import.meta.main){
   requireThat(host==='127.0.0.1' && socket?.startsWith('/') && input.database===database &&
     input.port===port && (input.mode==='administrator-v1' || Object.hasOwn(config.trust.issuers,input.owner?.host)),'请核对本机数据库及受信应用')
   const pool=new pg.Pool({host:socket,database,port,max:1,connectionTimeoutMillis:3000,statement_timeout:8000})
-  try{console.log(JSON.stringify(await enroll(pool,config.accounts.issuer,input,config.trust)))}
+  try{
+    const original=input.mode==='archive-frozen-v1'?localSource():undefined
+    console.log(JSON.stringify(await enroll(pool,config.accounts.issuer,input,config.trust,original)))
+  }
   catch{console.error('登记未完成，请核对审批、账号关联及运行环境');process.exitCode=1}
   finally{await pool.end()}
 }
