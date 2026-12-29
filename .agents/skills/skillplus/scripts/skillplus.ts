@@ -248,16 +248,26 @@ async function trial(read:boolean,origin:string,raw:string,send:typeof fetch){
 }
 
 export async function run(args:string[],send:typeof fetch=fetch){
-  const {positionals,values:v}=parseArgs({args,allowPositionals:true,strict:true,options:{
+  const {positionals,values:v,tokens}=parseArgs({args,allowPositionals:true,strict:true,tokens:true,options:{
     private:{type:'boolean'},public:{type:'boolean'},member:{type:'string'},'dry-run':{type:'boolean'},
     'examples-file':{type:'string'},'examples-digest':{type:'string'},'example-id':{type:'string'},'example-locale':{type:'string'},
     base:{type:'string'},'base-digest':{type:'string'},'base-file':{type:'string'},
-    datasets:{type:'boolean'},admin:{type:'boolean'},owner:{type:'string'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
+    datasets:{type:'boolean'},admin:{type:'boolean'},owner:{type:'string'},archive:{type:'string'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
     limit:{type:'string',default:'20'},channel:{type:'string',default:'public'},
     app:{type:'string',default:'web'},purpose:{type:'string',default:'learn'}
   }})
   const [cmd,id]=positionals
   check(!v.admin || cmd==='login','仅登录时可以请求管理员授权')
+  if(v.archive!==undefined || cmd==='data-restore'){
+    const names=tokens.filter(t=>t.kind==='option').map(t=>t.name)
+    check(new Set(names).size===names.length,'请为历史库操作的每个参数仅指定一个值')
+    check(hash(v.archive) && v.owner===undefined && v.profile &&
+      ['data-restore','data-mine','data-reuse','data-append','data-cancel'].includes(cmd),
+      '请仅为历史库恢复、读取、追加或取消指定 --archive 批准编号和 --profile 管理员会话，不能同时指定 --owner')
+    check(positionals.length===(cmd==='data-restore'||cmd==='data-mine'?1:2) &&
+      (v.reviewed===undefined || (hash(v.reviewed) && ['data-restore','data-append','data-cancel'].includes(cmd))) &&
+      (v.cursor===undefined || cmd==='data-mine'),'请核对历史库命令、版本编号和确认摘要')
+  }
   check(v.owner===undefined || (['mine','reuse','save','data-mine','data-reuse','data-save','data-append','data-cancel'].includes(cmd) && /^[a-f0-9]{64}$/.test(v.owner) && v.profile),'请核对作者标识和个人会话')
   check(!(v.private && v.public),'--private 和 --public 只能选择一个')
   const visibility=v.private?'private':v.public?'public':undefined
@@ -329,7 +339,7 @@ export async function run(args:string[],send:typeof fetch=fetch){
     }:undefined)
   }
   if(['repo-get','repo-set','shared','shared-reuse','account','login','logout','mine','reuse','save','submit','withdraw',
-    'data-save','data-append','data-cancel','data-select','data-discard','data-submit','data-withdraw','data-reuse','data-mine'].includes(cmd)){
+    'data-restore','data-save','data-append','data-cancel','data-select','data-discard','data-submit','data-withdraw','data-reuse','data-mine'].includes(cmd)){
     const origin=originOf(v.origin)
     check(positionals.length<=2,'请核对操作参数')
     if(cmd==='login'){
@@ -342,7 +352,8 @@ export async function run(args:string[],send:typeof fetch=fetch){
       return login(origin,send,text=>console.error(text),v.datasets,v.admin)
     }
     if(cmd==='logout')return logout(origin,v.profile)
-    const account=await openSession(origin,send,v.profile,cmd.startsWith('data-'),v.owner)
+    const account=await openSession(origin,send,v.profile,cmd.startsWith('data-'),v.owner,v.archive)
+    if(cmd==='data-restore')return account.restoreData(v.reviewed)
     if(cmd==='account')return account.account()
     if(cmd==='shared')return account.shared(v.cursor)
     if(cmd==='shared-reuse')return account.sharedVersion(id)

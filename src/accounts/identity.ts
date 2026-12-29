@@ -18,6 +18,12 @@ export function applicationId({host,subject}:Owner) {
   return digest(['openskill:app:v1',host,subject])
 }
 
+// 首次关联时还没有可锁的行。核对归属和写入关联在事务结束前共用同一主体锁。
+export async function lockIdentity(db:Connection, key:Owner|string) {
+  const id=typeof key==='string'?['author',key]:['application',key.host,key.subject]
+  await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[digest(id)])
+}
+
 export async function identify(db:Connection, owner:Owner, application=false) {
   const {rows:[link]} = await db.query(`SELECT CASE WHEN active=1 AND owner_version=$3 THEN principal_id END AS principal_id
     FROM principal_link WHERE host=$1 AND subject=$2 FOR UPDATE`,[owner.host,owner.subject,owner.owner_version])

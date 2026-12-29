@@ -37,10 +37,15 @@ function clean(value:unknown,max=512):string {
     '请补齐内容，移除外部链接、账号、路径与凭据')
   return value.trim()
 }
+type Provenance={
+  version:1,kind:'unknown'|'practice'|'past_exam',exam_year:number|null,priority:number,
+  difficulty_basis:string,evidence_digest:string
+}
 type Choice={
   format:'choice-v1',type:'single_choice'|'multiple_choice',difficulty:'easy'|'medium'|'hard',
   topic_path:string[],options:{id:string,text:string}[],correct_ids:string[],
   origin_sha256:string,locator:string,authority_digest:string
+  provenance?:Provenance
   explanation?:string
   answer_explanation?:{status:'ready',version:1,original_answer:string,original_explanation:string,markdown:string}
 }
@@ -60,6 +65,25 @@ function recordText(input:unknown,max=512,preserve=true) {
     !/(?:答案|正确选项)[(【\[]?[a-z]/iu.test(text),'请核对原件，移除残缺内容、私有路径、题前答案与解析')
   return value
 }
+// 普通分数不视作文件路径。隐私字段同样不能夹带解题提示。
+function safeBasis(text:string){
+  const prose=text.normalize('NFKC').replace(/\b\d+\/\d+\b(?!\.\w)/gu,'分数')
+  return !/[\\/]|file:/iu.test(prose) &&
+    !/(?:选[择项]?[a-z](?:项|正确|为正确|[。,.，]|$)|[a-z]项?[是为]?正确(?:答案|选项)|(?:answer|correctoption)is[a-z])/iu.test(normal(text))
+}
+function provenance(value:unknown):Provenance {
+  record(value,['version','kind','exam_year','priority','difficulty_basis','evidence_digest'])
+  const {version,kind,exam_year,priority,evidence_digest}=value
+  const difficulty_basis=recordText(value.difficulty_basis,256)
+  check(version===1 && (kind==='past_exam'
+    ? typeof exam_year==='number' && Number.isInteger(exam_year) && exam_year>=1900 && exam_year<=new Date().getUTCFullYear()
+    : (kind==='unknown'||kind==='practice') && exam_year===null) &&
+    typeof priority==='number' && Number.isInteger(priority) && priority>=1 && priority<=5 &&
+    typeof evidence_digest==='string' && /^[a-f0-9]{64}$/.test(evidence_digest) &&
+    safeBasis(difficulty_basis),
+    '请核对来源类别、考试年份、重点、难度依据和证据摘要')
+  return {version,kind,exam_year,priority,difficulty_basis,evidence_digest}
+}
 function explanationText(input:unknown):string {
   check(typeof input==='string' && input.length<=65536,'请核对原解析和独立详解')
   // 仅展开换行检查隐私与占位文字，写入时逐字保留原文和 Markdown。
@@ -69,7 +93,7 @@ function explanationText(input:unknown):string {
   return input
 }
 function choice(raw:unknown,stem:string):Choice {
-  record(raw,['format','type','difficulty','topic_path','options','correct_ids','origin_sha256','locator','authority_digest','explanation','answer_explanation'])
+  record(raw,['format','type','difficulty','topic_path','options','correct_ids','origin_sha256','locator','authority_digest','explanation','answer_explanation','provenance'])
   const {format,type,difficulty,topic_path,options,correct_ids,origin_sha256,authority_digest}=raw
   check(format==='choice-v1' && (type==='single_choice'||type==='multiple_choice') &&
     (difficulty==='easy'||difficulty==='medium'||difficulty==='hard') &&
@@ -92,6 +116,7 @@ function choice(raw:unknown,stem:string):Choice {
     correct_ids.every(id=>entries.some(o=>o.id===id)),'请核对权威答案，单选须有一个答案，多选须有至少两个不同答案')
   const item:Choice={format,type,difficulty,topic_path:topic_path.map(part=>recordText(part)),options:entries,
     correct_ids:[...correct_ids],origin_sha256,locator,authority_digest}
+  if(Object.hasOwn(raw,'provenance'))item.provenance=provenance(raw.provenance)
   if(!Object.hasOwn(raw,'explanation') && !Object.hasOwn(raw,'answer_explanation'))return item
   const explanation=explanationText(raw.explanation),detail=raw.answer_explanation
   record(detail,['status','version','original_answer','original_explanation','markdown'])
