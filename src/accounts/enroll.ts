@@ -19,7 +19,7 @@ type Approval={issuer:string,confirmed:boolean,evidence_digest:string} & (
 export function enroll(pool:Pool,issuer:string,approval:Approval):Promise<{linked:boolean,registered:boolean,receipt:string}>
 export function enroll(pool:Pool,issuer:string,approval:ArchiveApproval,trust:Trust):ReturnType<typeof registerArchive>
 export async function enroll(pool:Pool,issuer:string,approval:Approval|ArchiveApproval,trust?:Trust){
-  if(approval.mode==='archive-v1')return registerArchive(pool,issuer,structuredClone(approval),trust)
+  if(approval.mode==='archive-v1'||approval.mode==='archive-receipts-v1')return registerArchive(pool,issuer,structuredClone(approval),trust)
   const {mode,owner,admin,author,confirmed,evidence_digest}=structuredClone(approval)
   const valid=(p?:Principal)=>typeof p?.subject==='string' && !!p.subject.trim() &&
     p.subject===p.subject.trim() && !/[\x00-\x1f\x7f]/.test(p.subject) && p.subject.length<=512 &&

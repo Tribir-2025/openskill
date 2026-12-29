@@ -16,6 +16,11 @@ const fresh=()=>randomBytes(32).toString('base64url')
 const hash=(s:unknown)=>typeof s==='string' && /^[a-f0-9]{64}$/.test(s)
 const label=(s:unknown)=>typeof s==='string' && s.length>0 && s.length<=512 && s.trim()===s && s.isWellFormed() && !/[\x00-\x1f\x7f]/.test(s)
 const id=(s:string)=>/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(s)
+const archiveAuthor=(s:unknown)=>typeof s==='string' && s.length>=1 && s.length<=128 && s.trim()===s && s.isWellFormed() && /\p{L}/u.test(s) && !/[:@\p{Cc}\p{Cf}]/u.test(s) && !/^[a-f0-9]{64}$/i.test(s) && s.toLowerCase()!=='self'
+function archiveProof(grant:string,row:Record<string,unknown>,author:unknown,count:unknown){
+  if(hash(author))return !Object.hasOwn(row,'archive_proof')
+  return archiveAuthor(author) && row.archive_proof===digest(['archive-author-v1',grant,row.database_id,row.data_version,author,row.source_digest,count])
+}
 function archiveSummary(row:Record<string,unknown>){
   return row && Object.keys(row).length===5 && typeof row.id==='string' && id(row.id) &&
     label(row.database_id) && label(row.data_version) && hash(row.source_digest) &&
@@ -180,7 +185,8 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       const original=row.dataset
       check(row.id===key && label(row.database_id) && label(row.data_version) && original &&
         row.database_id===original.database_id && row.data_version===original.data_version &&
-        hash(original.author) && Array.isArray(original.records) && row.source_digest===digest(original),
+        Array.isArray(original.records) && row.source_digest===digest(original) &&
+        archiveProof(archive,row,original.author,original.records.length),
         '历史库原件与版本回执不一致，请重新核对')
     }
     return row
@@ -191,9 +197,11 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       check(archive && (reviewed===undefined || hash(reviewed)),'请核对历史库批准编号和预览摘要')
       const result=await request('/recover',reviewed===undefined?{}:{reviewed})
       const {database_id,data_version,author,source_digest,review_digest,record_count,saved}=result
-      check(label(database_id) && label(data_version) && hash(author) && hash(source_digest) &&
-        review_digest===digest(['recover-archive-v1',archive,source_digest]) &&
-        Number.isSafeInteger(record_count) && record_count>0 && Object.keys(result).length===(reviewed===undefined?6:7),
+      check(label(database_id) && label(data_version) && hash(source_digest) &&
+        Number.isSafeInteger(record_count) && record_count>0 && archiveProof(archive,result,author,record_count) &&
+        review_digest===(hash(author)?digest(['recover-archive-v1',archive,source_digest]):
+          digest(['recover-receipts-v1',archive,result.archive_proof])) &&
+        Object.keys(result).length===(reviewed===undefined?6:7)+(hash(author)?0:1),
         '请核对历史库恢复预览回执')
       if(reviewed!==undefined)check(review_digest===reviewed && archiveSummary(saved) &&
         saved.database_id===database_id && saved.data_version===data_version && saved.source_digest===source_digest,
@@ -268,7 +276,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       const user=await allow('dataset:write')
       check(user.permissions.includes('dataset:read') && id(base) && /^[a-f0-9]{64}$/.test(base_digest),
         '请核对数据库读写权限、原私有版本编号和来源摘要')
-      check(input && Object.keys(input).length===4 && (archive?hash(input.author):input.author===(owner??user.id)) &&
+      check(input && Object.keys(input).length===4 && (archive?(hash(input.author)||archiveAuthor(input.author)):input.author===(owner??user.id)) &&
         typeof input.database_id==='string' && typeof input.data_version==='string' &&
         Array.isArray(input.records) && input.records.length>0 && !containsSecret(input),
         '请核对增量文件的作者、库名、版本和内容')
