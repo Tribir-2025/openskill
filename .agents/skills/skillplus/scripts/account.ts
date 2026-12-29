@@ -13,7 +13,32 @@ type Draft={manifest:Record<string,unknown>,archive:string}
 type Profile={id:string,role:'guest'|'author'|'admin',permissions:string[]}
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex')
 const fresh=()=>randomBytes(32).toString('base64url')
+const hash=(s:unknown)=>typeof s==='string' && /^[a-f0-9]{64}$/.test(s)
+const label=(s:unknown)=>typeof s==='string' && s.length>0 && s.length<=512 && s.trim()===s && s.isWellFormed() && !/[\x00-\x1f\x7f]/.test(s)
 const id=(s:string)=>/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(s)
+function archiveSummary(row:Record<string,unknown>){
+  return row && Object.keys(row).length===5 && typeof row.id==='string' && id(row.id) &&
+    label(row.database_id) && label(row.data_version) && hash(row.source_digest) &&
+    typeof row.scan==='string' && ['pending','checking','clean','infected','error'].includes(row.scan)
+}
+// 按服务端顺序保留每个题号的首条记录。完全重复的增量沿用基线，不生成新版本。
+function archiveAppendDigest(data:{records:{uid:string}[]},delta:{uid:string}[],data_version:string){
+  const records=new Map<string,{uid:string}>()
+  for(const group of [data.records,delta]){
+    for(const row of group){
+      // 原件按托管时的题号规则核验，保留空白参与摘要计算。增量仍用新版本规则。
+      const key=row?.uid
+      check(group===delta?label(key):typeof key==='string' && key.isWellFormed() && key.length<=512 &&
+        !key.includes('\0') && !!key.normalize('NFKC').replace(/[\s\u001c-\u001f\u0085\u200b-\u200d\ufeff]/gu,''),
+        '请核对历史库及增量的题号')
+      const prior=records.get(row.uid)
+      if(prior)check(group===delta && digest(prior)===digest(row),'原库题号重复或增量内容冲突，请核对原件')
+      else records.set(row.uid,row)
+    }
+  }
+  check(records.size<=65536,'合并后的记录数量超过 65536 条，请核对内容')
+  return records.size===data.records.length?null:digest({...data,data_version,records:[...records.values()]})
+}
 function check(value:unknown,message='请检查 OpenSkill 的服务地址、授权和网络'):asserts value {
   if(!value)throw new AccountError(message)
 }
@@ -49,12 +74,13 @@ async function json(send:typeof fetch,path:string,options:RequestInit={},limit=5
 }
 
 // 每个宿主用户各建一个实例，未登录时不使用共享缓存，也不向公开目录附送身份。
-export function session(origin:string,send:typeof fetch=fetch,credentials?:Access,owner?:string) {
-  return createSession(origin,send,credentials,false,owner)
+export function session(origin:string,send:typeof fetch=fetch,credentials?:Access,owner?:string,archive?:string) {
+  return createSession(origin,send,credentials,false,owner,archive)
 }
 
-function createSession(origin:string,send:typeof fetch,credentials:Access|undefined,personal:boolean,owner?:string) {
+function createSession(origin:string,send:typeof fetch,credentials:Access|undefined,personal:boolean,owner?:string,archive?:string) {
   check(url(origin).origin===origin)
+  check(archive===undefined || (hash(archive) && credentials && owner===undefined),'请单独指定历史库批准编号及管理员会话')
   check(owner===undefined || (/^[a-f0-9]{64}$/.test(owner) && credentials),'请核对作者标识及个人会话')
   if(credentials)check(credentials.origin===origin && typeof credentials.access_token==='string' &&
     /^[a-zA-Z0-9._~+/-]+=*$/.test(credentials.access_token) && credentials.access_token.length<=8185,
@@ -64,7 +90,19 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
   const datasetHelp='若要授权数据库，请向 Agent 发送“登录 OpenSkill 并授权数据库”，或在个人终端使用 login --datasets，随后用新会话的 --profile 重试。'
   async function request(path:string,body?:object,datasets=path.startsWith('/me/dataset')){
     const originalPath=path
-    if(owner && path.startsWith('/me/')){
+    if(archive && path!=='/account'){
+      const target=path.split('?')[0]
+      const recover=path==='/recover'
+      const append=/^\/me\/datasets\/[a-f0-9-]+\/append$/.test(target)
+      const action=(body as {action?:string})?.action
+      check(recover || (append ? typeof action==='string' && ['part','status','commit','cancel'].includes(action)
+        : !body && /^\/me\/datasets(?:\/[a-f0-9-]+)?$/.test(target)),'历史库仅支持核对恢复、读取、追加和取消本人增量')
+      const current=await allow('authoring:delegate')
+      const write=append || (recover && Object.hasOwn(body!,'reviewed'))
+      check(current.role==='admin' && current.permissions.includes('dataset:read') &&
+        (!write || current.permissions.includes('dataset:write')),'请核对管理员代办和历史库读写权限')
+      path='/admin/archives/'+archive+(recover?path:path.slice(3))
+    }else if(owner && path.startsWith('/me/')){
       const target=path.split('?')[0]
       const append=/^\/me\/datasets\/[a-f0-9-]+\/append$/.test(target)
       check(append ? ['part','status','commit','cancel'].includes(String((body as {action?:string})?.action))
@@ -92,6 +130,8 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       check(Buffer.byteLength(JSON.stringify(metadata))<=256*1024 &&
         Buffer.byteLength(JSON.stringify(dataset??null))<=32*1024*1024,'数据集或审核信息超出限制')
     }
+    if(archive && [403,404,409].includes(status))
+      throw new AccountError('请核对历史库批准范围、原件和基线版本。若授权或原件有变化，请停止写入并重新核对。')
     if(owner && body && originalPath.startsWith('/me/datasets') && status===409)
       throw new AccountError('请核对目标作者、库号、托管原件和私库版本。追加时还需核对分片和题号，确认一致后用原操作重试。')
     if(path.endsWith('/append') && status===409)throw new AccountError('基线版本、分片或题号冲突。请核对当前版本与原增量，必要时取消原操作。')
@@ -106,7 +146,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     }
     if(trial && (status===404 || status===409))
       throw new AccountError('请刷新公开技能版本，核对试读范围和原查询参数。')
-    if(status===401 && owner)throw new AccountError('请在本人终端重新使用 login --admin 完成多因素验证，题库操作需加 --datasets。')
+    if(status===401 && (owner || archive))throw new AccountError('请在本人终端重新使用 login --admin 完成多因素验证，题库操作需加 --datasets。')
     if(status===401)throw new AccountError(data.login_url===origin+'/login'?guide(origin,datasets):unavailable)
     if(status===403 && !body && originalPath.startsWith('/me/datasets'))
       throw new AccountError('请核对当前会话的 dataset:read 权限。'+datasetHelp)
@@ -132,8 +172,34 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     check(current.permissions.includes(scope),'请重新授权 SkillPlus，缺少 '+scope+' 权限。'+(datasets?datasetHelp:''))
     return current
   }
+  async function data(key:string){
+    signedIn(true)
+    check(typeof key==='string' && id(key),'请核对数据集编号')
+    const row=await request('/me/datasets/'+key)
+    if(archive){
+      const original=row.dataset
+      check(row.id===key && label(row.database_id) && label(row.data_version) && original &&
+        row.database_id===original.database_id && row.data_version===original.data_version &&
+        hash(original.author) && Array.isArray(original.records) && row.source_digest===digest(original),
+        '历史库原件与版本回执不一致，请重新核对')
+    }
+    return row
+  }
   return {
-    account,allow,
+    account,allow,data,
+    async restoreData(reviewed?:string){
+      check(archive && (reviewed===undefined || hash(reviewed)),'请核对历史库批准编号和预览摘要')
+      const result=await request('/recover',reviewed===undefined?{}:{reviewed})
+      const {database_id,data_version,author,source_digest,review_digest,record_count,saved}=result
+      check(label(database_id) && label(data_version) && hash(author) && hash(source_digest) &&
+        review_digest===digest(['recover-archive-v1',archive,source_digest]) &&
+        Number.isSafeInteger(record_count) && record_count>0 && Object.keys(result).length===(reviewed===undefined?6:7),
+        '请核对历史库恢复预览回执')
+      if(reviewed!==undefined)check(review_digest===reviewed && archiveSummary(saved) &&
+        saved.database_id===database_id && saved.data_version===data_version && saved.source_digest===source_digest,
+        '恢复结果与核对的原件不一致，请停止并复核')
+      return result
+    },
     async share(key:string,manifest_digest:string,visibility:'private'|'public',scope:{channel:string,app:string,purpose:string},member?:string,preview=false){
       check(id(key) && /^[a-f0-9]{64}$/.test(manifest_digest) && ['private','public'].includes(visibility) &&
         (member===undefined||visibility==='private'&&/^[a-f0-9]{64}$/.test(member)),'请核对分享目标和范围')
@@ -198,14 +264,20 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       return request('/me/datasets/'+key+'/append',action==='select'?{action,base_digest:reviewed}:{action,operation:reviewed})
     },
     async appendData(base:string,base_digest:string,delta:unknown,cancel=false){
+      const input=(archive?structuredClone(delta):delta) as Record<string,unknown>
       const user=await allow('dataset:write')
       check(user.permissions.includes('dataset:read') && id(base) && /^[a-f0-9]{64}$/.test(base_digest),
         '请核对数据库读写权限、原私有版本编号和来源摘要')
-      const input=delta as Record<string,unknown>
-      check(input && Object.keys(input).length===4 && input.author===(owner??user.id) &&
+      check(input && Object.keys(input).length===4 && (archive?hash(input.author):input.author===(owner??user.id)) &&
         typeof input.database_id==='string' && typeof input.data_version==='string' &&
         Array.isArray(input.records) && input.records.length>0 && !containsSecret(input),
         '请核对增量文件的作者、库名、版本和内容')
+      const original=archive?await data(base):undefined
+      if(original){
+        check(original.source_digest===base_digest && input.author===original.dataset.author &&
+          input.database_id===original.database_id && label(input.data_version) && input.data_version!==original.data_version,
+          '请核对历史库原作者、基线版本、来源摘要和增量版本')
+      }
       const chunks:unknown[][]=[]
       let bytes=0
       for(const record of input.records){
@@ -221,8 +293,16 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       const meta={database_id:input.database_id,data_version:input.data_version,base_digest,
         delta_digest:digest(input.records),parts:chunks.length}
       if(cancel)return request(path,{...meta,action:'cancel'})
+      const merged=original?archiveAppendDigest(original.dataset,input.records,input.data_version):null
       const status=await request(path,{...meta,action:'status'})
       const result=(saved:Record<string,unknown>)=>{
+        if(original){
+          check(archiveSummary(saved) && saved.database_id===input.database_id && (merged
+            ? saved.id!==base && saved.data_version===input.data_version && saved.source_digest===merged
+            : saved.id===base && saved.data_version===original.data_version && saved.source_digest===base_digest),
+            '历史库追加回执与原件及增量不一致，请停止并复核')
+          return saved
+        }
         check(saved && saved.database_id===input.database_id &&
           (saved.data_version===input.data_version || saved.id===base && saved.source_digest===base_digest) &&
           typeof saved.id==='string' && id(saved.id) && typeof saved.source_digest==='string' &&
@@ -230,6 +310,8 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
         return saved
       }
       if(status.saved)return result(status.saved)
+      // 已提交操作可重放回执，头版本前移后不能继续上传旧增量。
+      if(original)check(original.head_id===base || original.head_id===null,'历史库基线已变化，请重新核对原件')
       check(Array.isArray(status.received) && status.received.every((n:number)=>Number.isInteger(n)&&n>=0&&n<chunks.length))
       for(const [index,records] of chunks.entries()){
         if(status.received.includes(index))continue
@@ -248,12 +330,11 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     async datasets(after?:string){
       signedIn(true)
       check(!after || id(after),'请使用数据集返回的下一页标识')
-      return request('/me/datasets'+(after?'?after='+after:''))
-    },
-    async data(key:string){
-      signedIn(true)
-      check(id(key),'请核对数据集编号')
-      return request('/me/datasets/'+key)
+      const page=await request('/me/datasets'+(after?'?after='+after:''))
+      if(archive)check(Object.keys(page).length===2 && Array.isArray(page.items) &&
+        page.items.every((row:Record<string,unknown>)=>archiveSummary(row) && row.database_id===page.items[0].database_id) &&
+        (page.next===null || typeof page.next==='string' && id(page.next)),'请核对历史库范围及版本列表')
+      return page
     },
     async submitData(key:string,source_digest:string){
       await allow('dataset:submit')
@@ -410,13 +491,14 @@ export async function login(origin:string,send:typeof fetch,display:(text:string
   await writeFile(await file(origin,profile,true),JSON.stringify(access),{flag:'wx',mode:0o600})
   return {...user,profile,message:'已登录。下一条私库命令使用 --profile '+profile+' ，请重新发起原操作。'}
 }
-export async function openSession(origin:string,send:typeof fetch,profile?:string,datasets=false,owner?:string){
+export async function openSession(origin:string,send:typeof fetch,profile?:string,datasets=false,owner?:string,archive?:string){
+  if(archive!==undefined)check(hash(archive) && profile && owner===undefined,'请单独指定历史库批准编号及管理员会话')
   if(owner!==undefined)check(/^[a-f0-9]{64}$/.test(owner) && profile,'请核对作者标识及个人会话')
   if(profile===undefined)return createSession(origin,send,undefined,true)
   try{
     const access=JSON.parse(await readFile(await file(origin,profile),'utf8'))
     check(access && typeof access==='object')
-    return createSession(origin,send,access,false,owner)
+    return createSession(origin,send,access,false,owner,archive)
   }
   catch {throw new AccountError(guide(origin,datasets))}
 }

@@ -17,6 +17,8 @@ export function database(path = ':memory:') {
       return {
         release,
         async query(sql, params = []) {
+          // 单连接的事务队列已互斥，真实的跨连接锁另由 PostgreSQL 用例验证。
+          if(sql==='SELECT pg_advisory_xact_lock(hashtextextended($1,0))')return {rows:[]}
           const statement = sqlite.prepare(sql.replace(/ FOR (?:UPDATE|SHARE)\b/g, '').replaceAll('question_json::jsonb','question_json'))
           const values = Object.fromEntries(params.map((v,i) => ['$' + (i + 1), v]))
           return { rows: statement.all(values) }

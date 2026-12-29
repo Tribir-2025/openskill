@@ -1,7 +1,9 @@
 import {randomUUID} from 'node:crypto'
 import {digest,requireThat,transaction,type Connection,type Pool} from '../db.ts'
 import {authenticate,permit,type Accounts,type Actor} from './authorization.ts'
-import {identify} from './identity.ts'
+import {identify,lockIdentity} from './identity.ts'
+import {approvedArchive,type ArchiveGrant} from './archive.ts'
+import type {Trust} from './tickets.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router,Request,Auth} from '../routes.ts'
 import type {Manifest,Scope} from '../registry/version.ts'
@@ -183,8 +185,8 @@ export async function independentReviewer(db:Connection,id:string,reviewer:strin
   requireThat(!rows.length,'请由未经办此版本的其他管理员审核')
 }
 
-type Work=(db:Connection,user:Actor,req:Request,operator?:string)=>Promise<unknown>
-export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
+type Work=(db:Connection,user:Actor,req:Request,operator?:string,grant?:ArchiveGrant)=>Promise<unknown>
+export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
   return (permission:string,work:Work,delegated?:string)=>async(req:Request)=>{
     const input={...req,body:structuredClone(req.body),params:structuredClone(req.params),query:structuredClone(req.query)}
@@ -200,18 +202,30 @@ export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>num
         return result
       }
       permit(user,'authoring:delegate',clock)
-      const owner=input.params.owner
-      requireThat(typeof owner==='string' && /^[0-9a-f]{64}$/.test(owner),'请核对目标作者的主体标识',400)
-      requireThat(owner!==user.id,'个人作品请使用本人入口')
+      let owner=input.params.owner
+      let grant:ArchiveGrant|undefined
+      if(input.params.grant!==undefined){
+        requireThat(user.role==='admin'&&accounts?.config,invalid)
+        grant=await approvedArchive(db,accounts.config.issuer,user.id,input.params.grant,trust)
+        owner=grant.owner_id
+      }else{
+        requireThat(typeof owner==='string' && /^[0-9a-f]{64}$/.test(owner),'请核对目标作者的主体标识',400)
+        requireThat(owner!==user.id,'个人作品请使用本人入口')
+        // 原应用的历史摘要不是本站个人身份。即使审批失效也不能切回个人代办通道。
+        await lockIdentity(db,owner)
+        const legacy=await db.query('SELECT 1 FROM dataset_archive_grant WHERE historical_owner=$1 OR grant_id=$1 LIMIT 1 FOR SHARE',[owner])
+        requireThat(!legacy.rows.length,'请使用原库的受信登记编号')
+      }
       // 仅下方显式注册的私库操作可选作者，鉴权、限流、留痕始终使用经办人。
       const action=delegated==='dataset.append'?String((input.body as Row)?.action):''
       if(delegated==='dataset.append')requireThat(typeof (input.body as Row)?.action==='string' && ['part','status','commit','cancel'].includes(action),'仅允许追加或取消本人代办的增量')
-      const result=await work(db,{...user,id:owner},input,user.id) as Row
+      const result=await work(db,{...user,id:owner},input,user.id,grant) as Row
+      const operation=delegated==='dataset.restore'?(result.saved?'dataset.save':'dataset.inspect'):delegated
       const saved=result.saved as Row|undefined
       const privateId=saved?.id??result.id??input.params.id??null
-      await db.query(`INSERT INTO delegated_action(id,operator_id,owner_id,client,action,private_id,acted_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7)`,[randomUUID(),user.id,owner,user.client,
-          action?'dataset.'+action:delegated,privateId===null?null:String(privateId),clock()])
+      await db.query(`INSERT INTO delegated_action(id,operator_id,owner_id,client,action,private_id,acted_at,archive_grant)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,[randomUUID(),user.id,owner,user.client,
+          action?'dataset.'+action:operation,privateId===null?null:String(privateId),clock(),input.params.grant??null])
       permit(user,permission,clock)
       return result
     }))
@@ -222,6 +236,8 @@ export function privateRoutes(app:Router,access:ReturnType<typeof createAccess>)
   return (method:'get'|'post',path:string,permission:string,action:string,work:Work)=>{
     app[method]('/v1/me/'+path,access(permission,work))
     app[method]('/v1/admin/owners/:owner/'+path,access(permission,work,action))
+    if(['dataset.read','dataset.list','dataset.append'].includes(action))
+      app[method]('/v1/admin/archives/:grant/'+path,access(permission,work,action))
   }
 }
 

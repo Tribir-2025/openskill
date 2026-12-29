@@ -1,7 +1,7 @@
 import {trialPolicy,type TrialTarget} from './guest.ts'
 import {randomUUID} from 'node:crypto'
 import {digest,requireThat,transaction,type Pool,type Connection} from '../db.ts'
-import {identify,taskOwner,type Owner} from '../accounts/identity.ts'
+import {identify,lockIdentity,taskOwner,type Owner} from '../accounts/identity.ts'
 import {allowScope,label} from '../datasets/hosting.ts'
 import {once} from '../operations/receipt.ts'
 import {resolve,type Selection} from '../registry/version.ts'
@@ -25,6 +25,8 @@ export async function linkInTransaction(db:Connection,owner:Owner,principal:stri
   proof(e)
   const {host,subject,owner_version}=owner
   requireThat([host,subject,principal].every(label) && !/^(?:guest(?:-policy)?|app:v1):/.test(principal) && integer(owner_version),'请核对应用、主体和账号代次')
+  await lockIdentity(db,owner)
+  await lockIdentity(db,principal)
   if (active) await db.query('INSERT INTO principal_link VALUES($1,$2,$3,$4,1) ON CONFLICT DO NOTHING',
     [host,subject,owner_version,principal])
   const {rows:[row]}=await db.query('SELECT * FROM principal_link WHERE host=$1 AND subject=$2 FOR UPDATE',[host,subject])

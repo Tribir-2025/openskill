@@ -88,13 +88,23 @@ node src/operations/preflight.ts web
 
 在独立实例的部署控制台使用建表账号和本地 PostgreSQL 套接字执行 `node src/accounts/enroll.ts < 已批准的登记文件`。PGHOST 指向专用套接字目录。普通服务账号没有登记权限。禁止将此命令接入 HTTP 或放入自动重启步骤。
 
-登记文件只留在部署端。要求 database、port、issuer 与当前实例一致。完成授权核验后填 confirmed 为 true 和审批记录的 SHA-256 作为 evidence_digest。部署登记支持以下三种输入。
+登记文件只留在部署端。要求 database、port、issuer 与当前实例一致。完成授权核验后填 confirmed 为 true 和审批记录的 SHA-256 作为 evidence_digest。个人及管理员登记支持以下三种输入。
 
 - `mode=administrator-v1` 只提供 admin，含身份服务的 subject 和同站 SkillPlus 本人登录回执 id。可先以普通账号核实身份，登记后再发起多因素代办授权。无需指定作者。
 - `mode=author-v1` 提供 author 和 owner。author 含已验证的外部登录或原生账号 subject 及同站 SkillPlus 回执 id。owner 含可信应用 host、已核实 subject 及当前 owner_version。必须确认来源账号和登录关联属于同一人，禁止按邮箱、显示名或个人声明猜测。普通登录无需执行此登记。
 - 不带 mode 的原格式仍同时登记 admin、author 和 owner，要求两个不同主体，整笔成功或回滚。
 
 按原审批重试，不改绑，不恢复已停用的管理员。完成后分别验证应用关联、代办权限和作者私库。对已托管数据库，代办写入还要求当前作者持有至少一个版本和来源摘要一致的完整私库原件。发现归属冲突或缺失原件时先核实历史权属和原件，不得改用同号空库接续。
+
+### 为已托管原库登记应用作者
+
+若独立站有完整托管原件，原作者沿用受信应用身份且从未建立个人关联，可按库登记 `mode=archive-v1`。只支持可复算的历史约定，即对渠道标识、英文冒号和原应用稳定主体逐字连接后的 UTF-8 内容计算 SHA-256。渠道标识中不能含冒号。不能以署名、邮箱、公开题面或随意填写的摘要申请。已有个人归属、关联失效、应用代次变化、同号其他作者或原件冲突应先核清，不能另建库。
+
+1. 备份并验证可恢复性，按升级步骤依次应用 `src/schema.sql` 与 `src/runtime-grants.sql`。核实实例、专用模式与运行角色。使用非默认模式时，在本机工具进程内用 `PGOPTIONS` 限定经过核实的可信搜索路径。核验 `/ready`、查毒进程的 UTC 时钟及签名时效。确认运行角色无审批和撤销权限。
+2. 独立核对应用当前账户的稳定主体、代次、原始导出和同站托管回执。将这些证据连同管理员授权、应用公钥指纹、库号、原始版本、内容摘要和题数归档，生成 `evidence_digest`。应用方核实账号仍有效并负责在代次变化前停用旧审批。工具能校验登记与原件的一致性，无法替应用验证外部授权或账户状态。
+3. 沿用上文的本机命令及 `database`、`port`、`issuer`、`admin`、`owner` 和 `evidence_digest`。补充 `mode=archive-v1`、原作者摘要 `historical_owner`、原署名 `publisher`、`selection`（`channel`、`app`、`purpose`、`skill_id`、`version`、`package_digest`）、`manifest_digest`、`database_id`、`data_version` 和 `record_count`。应用标识须与受信的 `owner.host` 一致。先用 `confirmed=false` 预览，不写登记。逐项对照独立证据中的 `source_digest` 和 `record_count`，确认无误后才以相同输入、`confirmed=true` 和 `reviewed` 等于预览的 `review_digest` 再执行。重复相同审批返回同一 `grant_id`。
+4. 将批准编号经受控渠道交给指定经办人，用 [SkillPlus 原库流程](.agents/skills/skillplus/references/share.md#受信历史题库) 先查私库，按需预览、确认恢复、回读、追加、复查。操作写入应用主体的私库，原件保留原作者摘要。审批不会生成登录、操纵账号绑定、授予审稿资格或更新公开版本。预览和确认分别验证整库题序、原件、审核凭据及来源摘要。验收应核对新旧版、查毒、重复提交、其他账号隔离，以及公开授权保持不变。
+5. 撤销时由部署方核实原审批后仅停用对应 `dataset_archive_grant` 的 `active`。使用 `delegated_action.archive_grant`、经办人、目标、私有版本与动作对账，复查后续请求被拒。保留原件、日志与批准记录，旧审批不能重放恢复或换绑。撤销批准不会删除已经保存的私有版本。
 
 ## 集成测试
 

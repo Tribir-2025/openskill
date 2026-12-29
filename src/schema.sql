@@ -187,9 +187,17 @@ CREATE TABLE IF NOT EXISTS authoring_admin (
   principal_id TEXT PRIMARY KEY, active INTEGER NOT NULL CHECK(active IN (0,1)),
   lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
 );
+-- 一个原库只能承接到一个已核实的应用主体。接口只能核对和锁定本机审批。
+CREATE TABLE IF NOT EXISTS dataset_archive_grant (
+  grant_id TEXT PRIMARY KEY, database_id TEXT NOT NULL UNIQUE,
+  historical_owner TEXT NOT NULL, owner_id TEXT NOT NULL, approval TEXT NOT NULL,
+  active INTEGER NOT NULL CHECK(active IN (0,1)), lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
+);
+CREATE INDEX IF NOT EXISTS archive_source_owner ON dataset_archive_grant(historical_owner);
 CREATE TABLE IF NOT EXISTS delegated_action (
   id TEXT PRIMARY KEY, operator_id TEXT NOT NULL, owner_id TEXT NOT NULL,
   client TEXT NOT NULL, action TEXT NOT NULL, private_id TEXT, acted_at BIGINT NOT NULL,
+  archive_grant TEXT REFERENCES dataset_archive_grant(grant_id),
   CHECK(operator_id<>owner_id)
 );
 CREATE INDEX IF NOT EXISTS delegated_action_review ON delegated_action(private_id,operator_id,action);

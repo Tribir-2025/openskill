@@ -38,7 +38,7 @@ MCP 可用 `catalog.search`、`version.resolve`、`package.fetch`。带同一渠
 
 ## 管理员代办
 
-按[管理员代办](references/share.md#管理员代办)上传或更新他人私有技能。本人终端用 `login --admin` 完成多因素验证，题库加 `--datasets`。`account` 核对管理员权限，每次显式传 `--owner 已核对的目标作者主体标识`。未授权、过期或服务不支持时停止，禁改存管理员名下。提审和分享由作者办理。
+按[管理员代办](references/share.md#管理员代办)在本人终端用 `login --admin` 完成多因素验证，题库加 `--datasets`。`account` 核权。代存私有版本显式传 `--owner 已核实的作者主体`。受信历史题库单用 `--archive 批准编号`，`data-restore` 先预览。未授权、过期或服务不支持即停，禁改存本人名下。作者自行提审和分享。
 
 ## 从会话创作与分享
 
@@ -58,8 +58,6 @@ MCP 可用 `catalog.search`、`version.resolve`、`package.fetch`。带同一渠
 4. 用户明确要求移除时运行 `remove 完整标识`。该命令离线工作，不修改远端发布、数据库授权或订单。写入后重新 `list` 并报告版本及是否需要宿主重新加载。
 5. 若发现同名冲突、内容变化或遗留的 `.skillplus-名称.lock`，停止该项写入并核对原件。`previous` 是旧目录，`next` 是待启用副本。保留未确认的文件。
 
-发现、下载和使用技能均免费。数据库权限由 OpenSkill 服务端判定。仅在用户需要具体数据且宿主已提供受信授权时调用已配置的资源工具。不要要求用户在对话中粘贴服务密钥，不主动发起试用、购买或支付。
+技能查找、下载、使用均免费。数据库权限由服务端判定。仅按用户需求和宿主受信授权调用资源工具。禁索取密钥或主动试用、购买、支付。
 
-数据操作先用 `data-intent 文件.json` 离线核对摘要。资源目录 library、查询与写入见 references/host.md。
-
-- 仓库权限使用 repo-get、repo-set、shared、shared-reuse，见 references/share.md。
+`data-intent 文件.json` 离线核对摘要。资源目录 library、读写见 references/host.md。仓库权限 repo-get、repo-set、shared、shared-reuse 见 references/share.md。

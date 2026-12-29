@@ -4,6 +4,8 @@ declare module 'pg' {
     on(name:'error',listener:(error:Error)=>void):void
   }
   class Pool {
+    // 本机登记仅使用受信套接字，按进程身份和本机配置选择角色。
+    constructor(options:{host:string,port:number,database:string,max:1,connectionTimeoutMillis:number,statement_timeout:number})
     constructor(options:{
       host:string,port:number,user:string,database:string,password:string,max:number,
       ssl:false|{rejectUnauthorized:true},application_name:string,connectionTimeoutMillis:number,
