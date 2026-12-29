@@ -4,6 +4,7 @@ import {identity} from './authorization.ts'
 import {report} from '../registry/scanner.ts'
 import {resolve,type Selection} from '../registry/version.ts'
 import {checkInterviewPapers,label,projectRecord,type Dataset} from '../datasets/hosting.ts'
+import {frozenBatches,type FrozenBatch,type FrozenSource} from './frozen.ts'
 import type {Trust} from './tickets.ts'
 
 type Origin={
@@ -15,7 +16,8 @@ type Receipt={batch:string,manifest:string,receipt:string,scope:Record<string,un
 type Binding={rights:string,original:string}
 export type ArchiveApproval=Origin & {
   admin:{subject:string,id:string},confirmed:boolean,reviewed?:string
-} & ({mode:'archive-v1'}|{mode:'archive-receipts-v1',source_digest:string,receipts:Receipt[]})
+} & ({mode:'archive-v1'}|{mode:'archive-receipts-v1',source_digest:string,receipts:Receipt[]}|
+  {mode:'archive-frozen-v1',source_digest:string,receipts:Receipt[],frozen:FrozenBatch[]})
 export type ArchiveGrant=Origin & {operator:string,signer:string,owner_id:string,source_digest:string,receipts?:Binding}
 export const grantId=(grant:ArchiveGrant)=>digest(['dataset-archive-grant-v1',grant])
 export const archiveAuthor=(grant:ArchiveGrant)=>grant.receipts?grant.publisher:grant.historical_owner
@@ -28,20 +30,24 @@ function signer(trust:Trust|undefined,host:string){
   return digest(trust.issuers[host])
 }
 
-
 // 旧版按批次写入权属摘要。独立核对目标主体与每批完整题号，不能由经办人直接指定权属摘要。
-function receiptRoot(input:ArchiveApproval){
+function receiptRoot(input:ArchiveApproval,original?:FrozenSource){
+  if(input.mode!=='archive-frozen-v1')requireThat(!original&&!Object.hasOwn(input,'frozen'),invalid)
   if(input.mode==='archive-v1'){
     requireThat(!Object.hasOwn(input,'receipts')&&!Object.hasOwn(input,'source_digest'),invalid)
     return
   }
   const {receipts,historical_owner,record_count}=input
-  requireThat(input.mode==='archive-receipts-v1'&&hash(input.source_digest)&&
-    Array.isArray(receipts)&&receipts.length>0&&receipts.length<=record_count,invalid)
+  requireThat(hash(input.source_digest)&&Array.isArray(receipts)&&receipts.length<=record_count,invalid)
+  let batches=new Map<string,string>()
+  if(input.mode==='archive-frozen-v1'){
+    requireThat(original&&Array.isArray(input.frozen)&&input.frozen.length>0&&
+      input.frozen.length+receipts.length<=record_count,invalid)
+    batches=frozenBatches(original,input.frozen,historical_owner,input.owner.host,input.selection.channel)
+  }else requireThat(input.mode==='archive-receipts-v1'&&receipts.length>0,invalid)
   const fields=(v:Record<string,unknown>)=>v&&typeof v==='object'&&!Array.isArray(v)&&
     Object.keys(v).length>0&&Object.keys(v).length<=32&&Object.entries(v).every(([k,x])=>
       clean(k)&&(typeof x==='boolean'||Number.isSafeInteger(x)||clean(x)))
-  const batches=new Map<string,string>()
   for(const row of receipts){
     requireThat(row&&Object.keys(row).sort().join(',')==='batch,extra,manifest,receipt,scope,uids_digest'&&
       [row.batch,row.manifest,row.receipt,row.uids_digest].every(hash)&&fields(row.scope)&&
@@ -149,7 +155,7 @@ async function source(db:Connection,input:Origin,operator:string,rights?:string)
 }
 
 // 仅由同机登记工具调用，预览和确认都从当前批准版本计算，HTTP 角色无写权限。
-export async function registerArchive(pool:Pool,issuer:string,input:ArchiveApproval,trust?:Trust){
+export async function registerArchive(pool:Pool,issuer:string,input:ArchiveApproval,trust?:Trust,snapshot?:FrozenSource){
   const {owner,admin,selection,publisher,historical_owner,database_id,data_version,manifest_digest,
     record_count,evidence_digest,confirmed}=input
   const url=new URL(issuer)
@@ -159,16 +165,18 @@ export async function registerArchive(pool:Pool,issuer:string,input:ArchiveAppro
     owner.owner_version>=0&&owner.owner_version<=2147483647&&hash(manifest_digest)&&hash(selection.package_digest)&&
     [selection.channel,selection.purpose,selection.version,selection.skill_id,publisher,database_id,data_version].every(clean)&&
     Number.isSafeInteger(record_count)&&record_count>0&&record_count<=65536&&typeof confirmed==='boolean',invalid)
-  const rights=receiptRoot(input)
+  const rights=receiptRoot(input,snapshot)
+  const evidence=input.mode==='archive-frozen-v1'?digest(['archive-frozen-v1',evidence_digest,snapshot?.sha256,
+    input.frozen.map(row=>digest(row)).sort()]):evidence_digest
   const operator=admin.id
   const key=signer(trust,owner.host)
   return transaction(pool,async db=>{
     const adminRow=await db.query('SELECT 1 FROM authoring_admin WHERE principal_id=$1 AND active=1 FOR SHARE',[operator])
     requireThat(adminRow.rows.length===1,invalid)
     const {origin:original}=await source(db,input,operator,rights)
-    if(input.mode==='archive-receipts-v1')requireThat(input.source_digest===original.source_digest,changed,409)
+    if(input.mode!=='archive-v1')requireThat(input.source_digest===original.source_digest,changed,409)
     const grant:ArchiveGrant={owner,historical_owner,publisher,selection,manifest_digest,database_id,data_version,
-      record_count,evidence_digest,issuer,operator,signer:key,...original}
+      record_count,evidence_digest:evidence,issuer,operator,signer:key,...original}
     await checkCopies(db,grant)
     const grant_id=grantId(grant)
     if(grant.receipts){

@@ -1,6 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {generateKeyPairSync} from 'node:crypto'
+import {createHash,generateKeyPairSync} from 'node:crypto'
+import {gzipSync} from 'node:zlib'
 import {database} from './database.ts'
 import {sample} from './standalone.ts'
 import {digest,transaction,type Connection} from '../src/db.ts'
@@ -258,7 +259,9 @@ test('误把批准编号当个人作者不能读取或另存，预览和列表�
 })
 
 import {execFileSync} from 'node:child_process'
-import {readFileSync} from 'node:fs'
+import {closeSync,mkdtempSync,openSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {randomBytes} from 'node:crypto'
 import pg from 'pg'
 import type {Pool} from '../src/db.ts'
@@ -266,8 +269,9 @@ import {session} from '../.agents/skills/skillplus/scripts/account.ts'
 import {clamav,scanOne,report} from '../src/registry/scanner.ts'
 
 // 仅在显式的本机一次性测试库运行，独立模式、受限接口角色和合成原件。
-if(process.env.PGDATABASE==='openskill_test')for(const signed of [false,true])
-test((signed?'逐题原凭据':'原作者摘要')+'在独立数据库中使用标准客户端恢复、追加、扫描和回读两版',async t=>{
+if(process.env.PGDATABASE==='openskill_test')for(const method of ['hash','batch','frozen'])
+test((method==='frozen'?'冻结课程':method==='batch'?'逐题原凭据':'原作者摘要')+'在独立数据库中使用标准客户端恢复、追加、扫描和回读两版',async t=>{
+  const signed=method!=='hash'
   const {PGHOST:host,PGPORT:port,PGUSER:user}=process.env
   assert.ok(host?.startsWith('/')&&port&&user)
   const schema='os_arch_'+randomBytes(9).toString('hex'),role=schema+'_http'
@@ -310,6 +314,7 @@ test((signed?'逐题原凭据':'原作者摘要')+'在独立数据库中使用�
     explanation,answer_explanation:{status:'ready' as const,version:1 as const,original_answer:'B. 三分之二',
       original_explanation:explanation,markdown:'通分后两个分子分别为三和四，相同分母下分子大的分数更大。'}}
   const record={uid:'first',scope:'math',content:'哪一个分数较大？',question}
+  const old=method==='frozen'?frozenFixture(record.uid):undefined
   const data={database_id:'fractions',data_version:'v1',author:signed?'分数练习社':sourceOwner,records:[record]}
   const archive=sample('math')
   const manifest={skill_id:'math',name:'数学',version:'1',publisher:'分数练习社',category:'business',
@@ -318,6 +323,7 @@ test((signed?'逐题原凭据':'原作者摘要')+'在独立数据库中使用�
   await transaction(authority,async db=>{
     await db.query('INSERT INTO authoring_admin(principal_id,active) VALUES ($1,1)',[admin.id])
     const question_review=signed?ticketReview(ticket(record.uid)):{reviewer:'second-editor',review_digest:digest('checked'),rights_digest:digest('permitted'),answer_verified:true}
+    if(old)question_review.rights_digest=old.key
     const quality={reviewed:true,permitted:true,source_digest:digest(data),
       quality:[{record_digest:digest(record),complete:true,safe_for_practice:true,question_review}]}
     await hostDataset(db,quality,data)
@@ -327,14 +333,15 @@ test((signed?'逐题原凭据':'原作者摘要')+'在独立数据库中使用�
       ['math','1',JSON.stringify(manifest),digest(manifest),archive])
     await db.query('INSERT INTO publication VALUES ($1,$2,$3,$4,$5,$6,1)',['math-channel',appName,'learn','math','1',digest(manifest)])
   })
-  const mode=signed?{mode:'archive-receipts-v1' as const,source_digest:digest(data),receipts:[ticket(record.uid)]}:{mode:'archive-v1' as const}
+  const mode=old?{mode:'archive-frozen-v1' as const,frozen:old.frozen,source_digest:digest(data),receipts:[]}:
+    signed?{mode:'archive-receipts-v1' as const,source_digest:digest(data),receipts:[ticket(record.uid)]}:{mode:'archive-v1' as const}
   const approval={...mode,issuer,admin,owner,evidence_digest:digest('historical-proof'),
     historical_owner:sourceOwner,record_count:1,publisher:manifest.publisher,
     selection:{channel:'math-channel',app:appName,purpose:'learn',skill_id:'math',version:'1',package_digest:digest(archive)},
     manifest_digest:digest(manifest),database_id:data.database_id,data_version:data.data_version}
-  const preview=await enroll(authority,issuer,{...approval,confirmed:false},hosts)
+  const preview=await enroll(authority,issuer,{...approval,confirmed:false},hosts,old?.snapshot())
   assert.ok('review_digest' in preview)
-  const grant=await enroll(authority,issuer,{...approval,confirmed:true,reviewed:preview.review_digest},hosts)
+  const grant=await enroll(authority,issuer,{...approval,confirmed:true,reviewed:preview.review_digest},hosts,old?.snapshot())
   assert.ok('grant_id' in grant)
   // 已通过归档核验但尚未提交时，另一连接不能首次关联同一来源主体。
   await transaction(runtime,async current=>{
@@ -409,7 +416,7 @@ async function importedCopy(db:Connection,data:Dataset,review:Review){
     decided_at,quality_digest) VALUES ('original-review',$1,$2,'archive-import',1,'approved','independent',2,$3)`,
     [row.id,approval,digest(review)])
 }
-async function imported(mixed=false,reviewer='original-editor'){
+async function imported(mixed=false,reviewer='original-editor',firstRights?:string,oneBatch=false){
   const {pool,sqlite}=database()
   const app=buildApp(pool,hosts,()=>now*1000,undefined,{config,resolve:async k=>sessions[k]})
   const publisher='分数练习社'
@@ -423,7 +430,7 @@ async function imported(mixed=false,reviewer='original-editor'){
   const receipts=[first,second]
   const review={source_digest:digest(data),reviewed:true,permitted:true,quality:data.records.map((r,i)=>({
     record_digest:digest(r),complete:true,safe_for_practice:true,
-    question_review:{...ticketReview(receipts[i],mixed&&i===1?digest('unrelated'):sourceOwner),reviewer}}))}
+    question_review:{...ticketReview(receipts[i],mixed&&i===1?digest('unrelated'):sourceOwner),reviewer,...((i===0||oneBatch)&&firstRights?{rights_digest:firstRights}:{})}}))}
   await transaction(pool,async db=>{
     await hostDataset(db,review,data)
     await importedCopy(db,data,review)
@@ -550,4 +557,136 @@ test('署名库预览拒绝已撤销或证据不同的原审批，不持久化�
   await assert.rejects(preview({evidence_digest:digest('unrelated evidence')}))
   f.sqlite.prepare('UPDATE dataset_archive_grant SET active=0 WHERE grant_id=?').run(grant)
   await assert.rejects(preview({}))
+})
+
+// 两代权属凭据可以共存。原始签收摘要由本机可信来源另外交付。
+function frozenFixture(uid:string){
+  const manifest=digest('frozen-manifest')
+  const ref={id:'volume',version:'edition',hash:manifest}
+  const review=digest('frozen-course-review')
+  const entry={author:sourceOwner,review,banks:[ref]}
+  const course={listing:'lesson',author_digest:sourceOwner,review_digest:review,body:'分数练习',body_digest:digest('分数练习')}
+  const source={bank_id:ref.id,question_uid:uid,manifest_hash:manifest,bank_version_id:ref.version}
+  const grants=['first','second'].map(id=>({id,bank:ref.id,bank_version:ref.version,manifest,consumer:digest(['draft',id]),consumer_type:'skill_draft',
+    status:'active',actions:{publish:true,recall:true},limits:{internal_only:true},scope:{}}))
+  const content={checksum:digest('frozen-receipt'),catalog:[{id:'lesson',entry,state:'review'}],grants,
+    review:{courses:[course],banks:[{id:ref.id,version:ref.version,questions:[source]}],issues:[] as {bank:string,version:string,uid:string}[]}}
+  const snapshot=()=>{
+    const bytes=gzipSync(JSON.stringify(content))
+    return {bytes,sha256:createHash('sha256').update(bytes).digest('hex'),host:appName,channel:'math-channel'}
+  }
+  const frozen=[{listing:course.listing,bank:ref.id,version:ref.version,manifest,uids_digest:digest([uid])}]
+  return {frozen,snapshot,content,key:digest([content.checksum,review,grants])}
+}
+
+test('冻结课程凭据与后续批次共存，恢复后的主体、版本与客户端回执不变',async t=>{
+  const archive=frozenFixture('a')
+  const f=await imported(false,'original-editor',archive.key);t.after(()=>f.app.close())
+  const request={...f.approval,mode:'archive-frozen-v1' as const,frozen:archive.frozen,receipts:f.approval.receipts.slice(1)}
+  const trusted=archive.snapshot()
+  const preview=await enroll(f.pool,issuer,{...request,confirmed:false},hosts,trusted)
+  const ack=await enroll(f.pool,issuer,{...request,confirmed:true,reviewed:preview.review_digest},hosts,trusted)
+  assert.ok('grant_id'in ack)
+  const grant=ack.grant_id
+  const initial=await f.request(grant,'/recover',{})
+  assert.equal(initial.status,200)
+  const v=initial.value
+  assert.equal(v.archive_proof,digest(['archive-author-v1',grant,f.data.database_id,f.data.data_version,f.data.author,digest(f.data),2]))
+  const saved=await f.request(grant,'/recover',{reviewed:v.review_digest})
+  assert.equal(saved.status,200)
+  assert.deepEqual((await f.request(grant,'/datasets/'+saved.value.saved.id)).value.dataset,f.data)
+  const stored=String(f.sqlite.prepare('SELECT approval FROM dataset_archive_grant').get()?.approval)
+  assert.ok(!stored.includes('skill_draft')&&!stored.includes(archive.key)&&!stored.includes(trusted.sha256))
+  assert.equal(JSON.parse(stored).owner_id,appOwner)
+  f.sqlite.exec("UPDATE dataset_archive_grant SET active=0")
+  assert.equal((await f.request(grant,'/datasets')).status,403)
+})
+
+test('缺少独立签收、换作者、换课、替换版本、范围或许可排序均不能认领原署名库',async t=>{
+  const a=frozenFixture('a')
+  const f=await imported(false,'original-editor',a.key);t.after(()=>f.app.close())
+  const request={...f.approval,mode:'archive-frozen-v1' as const,frozen:a.frozen,receipts:f.approval.receipts.slice(1),confirmed:false}
+  const pin=a.snapshot()
+  const preview=(change:object={},proof:typeof pin|undefined=pin)=>enroll(f.pool,issuer,{...request,...change},hosts,proof)
+  await assert.rejects(enroll(f.pool,issuer,{...request,original:pin} as typeof request,hosts))
+  await assert.rejects(preview({},{...pin,sha256:digest('unrelated')}))
+  await assert.rejects(preview({},{...pin,host:'unrelated'}))
+  await assert.rejects(preview({},{...pin,channel:'unrelated'}))
+  const stranger={...owner,subject:'unrelated'}
+  await assert.rejects(preview({owner:stranger,historical_owner:digest('math-channel:'+stranger.subject)}))
+  await assert.rejects(preview({mode:'archive-receipts-v1'}))
+  for(const change of [{listing:'other'},{bank:'other'},{version:'other'},{manifest:digest('other')},
+    {uids_digest:digest(['b'])},{rights_digest:a.key}]){
+    await assert.rejects(preview({frozen:[{...a.frozen[0],...change}]}))
+  }
+  await assert.rejects(preview({frozen:[]}))
+  await assert.rejects(preview({frozen:[...a.frozen,...a.frozen]}))
+  await assert.rejects(preview({receipts:[]}))
+  const valid=await preview()
+  for(const alter of [
+    (s:typeof a.content)=>{s.catalog[0].entry.author=digest('other')},
+    (s:typeof a.content)=>{s.review.courses[0].author_digest=digest('other')},
+    (s:typeof a.content)=>{s.review.courses[0].body='其他课程'},
+    (s:typeof a.content)=>{s.review.banks[0].questions[0].question_uid='b'},
+    (s:typeof a.content)=>{s.review.banks[0].questions[0].bank_id='other'},
+    (s:typeof a.content)=>{s.review.issues.push({bank:'volume',version:'edition',uid:'a'})},
+    (s:typeof a.content)=>{s.grants.reverse()},
+    (s:typeof a.content)=>{s.grants[0].scope={other:true}},
+    (s:typeof a.content)=>{s.grants[0].actions.publish=false},
+    (s:typeof a.content)=>{s.grants[0].limits.internal_only=false},
+    (s:typeof a.content)=>{s.grants[0].status='revoked'}
+  ]){
+    const other=frozenFixture('a');alter(other.content)
+    await assert.rejects(preview({},other.snapshot()))
+  }
+  const reissued=frozenFixture('a')
+  reissued.content.review.issues.push({bank:'another-volume',version:'edition',uid:'a'})
+  const updated=await preview({},reissued.snapshot())
+  assert.notEqual(updated.review_digest,valid.review_digest)
+  await assert.rejects(enroll(f.pool,issuer,{...request,confirmed:true,reviewed:valid.review_digest},hosts,reissued.snapshot()))
+  assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM dataset_archive_grant').get()?.n,0)
+})
+
+test('纯冻结批次的同一审核凭据不能指向第二名作者或缺少另一侧的登记',async t=>{
+  const a=frozenFixture('a')
+  const {review,catalog}=a.content
+  review.banks[0].questions.push({...review.banks[0].questions[0],question_uid:'b'})
+  a.frozen[0].uids_digest=digest(['a','b'])
+  const f=await imported(false,'original-editor',a.key,true);t.after(()=>f.app.close())
+  const request={...f.approval,mode:'archive-frozen-v1' as const,frozen:a.frozen,receipts:[],confirmed:false}
+  const preview=()=>enroll(f.pool,issuer,request,hosts,a.snapshot())
+  await preview()
+  const author=digest('second-author'),listing='second-lesson'
+  const other={...review.courses[0],listing,author_digest:author}
+  review.courses.push(other)
+  await assert.rejects(preview())
+  catalog.push({...catalog[0],id:listing,entry:{...catalog[0].entry,author}})
+  await assert.rejects(preview())
+  review.courses.pop()
+  await assert.rejects(preview())
+  assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM dataset_archive_grant').get()?.n,0)
+})
+
+test('本机独立只读文件分别提供压缩原件和签收摘要，调换文件会被拒绝',t=>{
+  const {bytes,...pin}=frozenFixture('a').snapshot()
+  const folder=mkdtempSync(join(tmpdir(),'frozen-test-'))
+  t.after(()=>rmSync(folder,{recursive:true,force:true}))
+  const run=(a:Buffer|string,b:Buffer|string)=>{
+    const descriptors:number[]=[]
+    try{
+      for(const [name,value]of [['archive',a],['trusted',b]]as const){
+        const path=join(folder,name)
+        writeFileSync(path,value,{mode:0o600})
+        descriptors.push(openSync(path,'r'))
+      }
+      const script="import {localSource} from './src/accounts/frozen.ts';"+
+        "import {createHash} from 'node:crypto';const {bytes,...pin}=localSource();"+
+        "if(createHash('sha256').update(bytes).digest('hex')!==pin.sha256)process.exit(1);"+
+        "console.log(JSON.stringify(pin))"
+      return execFileSync(process.execPath,['--input-type=module','-e',script],
+        {cwd:new URL('../',import.meta.url),stdio:['ignore','pipe','pipe',...descriptors],encoding:'utf8'})
+    }finally{for(const fd of descriptors)closeSync(fd)}
+  }
+  assert.deepEqual(JSON.parse(run(bytes,JSON.stringify(pin))),pin)
+  assert.throws(()=>run(JSON.stringify(pin),bytes))
 })
