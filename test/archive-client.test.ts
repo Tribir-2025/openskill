@@ -261,3 +261,91 @@ test('授权过期、拒绝或冲突时隐藏远端原因，不转入普通代�
     assert.deepEqual(calls.map(c=>c.url),[origin+path+'/recover'])
   }
 })
+
+test('原署名档案凭据绑定批准、版本和原件，CLI 可预览确认和回读',async t=>{
+  await isolated(t)
+  const original={...dataset,author:'示例作者'}
+  const source=sha(JSON.stringify(original))
+  const proof=sha(JSON.stringify(['archive-author-v1',grant,original.database_id,original.data_version,original.author,source,original.records.length]))
+  const reviewed=sha(JSON.stringify(['recover-receipts-v1',grant,proof]))
+  const receipt={database_id:original.database_id,data_version:original.data_version,author:original.author,
+    source_digest:source,record_count:original.records.length,archive_proof:proof,review_digest:reviewed}
+  const result={...receipt,saved:{...summary,source_digest:source}}
+  const read={...base,source_digest:source,dataset:original,archive_proof:proof}
+  const {send}=service([receipt,result,read])
+  assert.deepEqual(await run(['data-restore',...args],send),receipt)
+  assert.deepEqual(await run(['data-restore',...args,'--reviewed',reviewed],send),result)
+  assert.deepEqual(await run(['data-reuse',id,...args],send),read)
+})
+
+test('原署名档案回读必须核对凭据、作者和版本后才能追加或取消',async()=>{
+  const original={...dataset,author:'示例作者'}
+  const source=sha(JSON.stringify(original))
+  const proof=sha(JSON.stringify(['archive-author-v1',grant,original.database_id,original.data_version,original.author,source,original.records.length]))
+  const read={...base,dataset:original,source_digest:source,archive_proof:proof}
+  const change={...delta,author:original.author}
+  for(const broken of [{...read,archive_proof:'f'.repeat(64)},{...read,archive_proof:undefined},
+    {...read,data_version:'2'}, {...read,dataset:{...original,author:'其他作者'}}]){
+    for(const cancel of [false,true]){
+      const {api,calls}=service([broken])
+      await assert.rejects(api.appendData(id,source,change,cancel))
+      assert.ok(calls.every(call=>call.method==='GET'))
+    }
+  }
+  const {api,calls}=service([read,{cancelled:true}])
+  assert.deepEqual(await api.appendData(id,source,change,true),{cancelled:true})
+  assert.deepEqual(calls.map(call=>call.method),['GET','POST'])
+})
+
+test('拒绝非法原署名及旧账号回执混入原署名凭据',async()=>{
+  const bad=[' self ','self','x:y','a@b','字\u200b','字\n','A'.repeat(64),'字'.repeat(129),'123','😀']
+  for(const name of bad){
+    const source=summary.source_digest
+    const proof=sha(JSON.stringify(['archive-author-v1',grant,'practice','1',name,source,1]))
+    const receipt={...preview,author:name,archive_proof:proof,review_digest:sha(JSON.stringify(['recover-receipts-v1',grant,proof]))}
+    await assert.rejects(service([receipt]).api.restoreData())
+  }
+  await assert.rejects(service([{...preview,archive_proof:'d'.repeat(64)}]).api.restoreData())
+  await assert.rejects(service([{...base,archive_proof:'d'.repeat(64)}]).api.data(id))
+})
+
+test('原署名多版本各自签收，不能跨版本或批准范围重用凭据',async()=>{
+  const first={...dataset,author:'示例作者'}
+  const next={...first,data_version:'2',records:[...first.records,second]}
+  const item=(data:typeof first,permit=grant)=>{
+    const source_digest=sha(JSON.stringify(data))
+    return {...base,dataset:data,database_id:data.database_id,data_version:data.data_version,source_digest,
+      archive_proof:sha(JSON.stringify(['archive-author-v1',permit,data.database_id,data.data_version,data.author,source_digest,data.records.length]))}
+  }
+  const a=item(first),b=item(next)
+  assert.deepEqual(await service([a,b]).api.data(id),a)
+  assert.deepEqual(await service([b]).api.data(id),b)
+  for(const bad of [{...b,archive_proof:a.archive_proof},item(next,admin),
+    {...b,archive_proof:sha(JSON.stringify(['archive-author-v1',grant,next.database_id,next.data_version,next.author,b.source_digest,1]))},
+    {...a,archive_proof:undefined}])await assert.rejects(service([bad]).api.data(id))
+})
+
+test('原署名合法边界及确认回执的摘要必须匹配',async()=>{
+  for(const name of ['字','A'.repeat(128),'作者😀']){
+    const source=summary.source_digest
+    const proof=sha(JSON.stringify(['archive-author-v1',grant,'practice','1',name,source,1]))
+    const receipt={...preview,author:name,archive_proof:proof,review_digest:sha(JSON.stringify(['recover-receipts-v1',grant,proof]))}
+    assert.deepEqual(await service([receipt]).api.restoreData(),receipt)
+    await assert.rejects(service([{...receipt,saved:summary}]).api.restoreData('e'.repeat(64)))
+    await assert.rejects(service([{...receipt,saved:{...summary,data_version:'2'}}]).api.restoreData(receipt.review_digest))
+  }
+})
+
+test('原署名追加只能使用已核验版本及原作者',async()=>{
+  const original={...dataset,author:'示例作者'}
+  const source=sha(JSON.stringify(original))
+  const proof=sha(JSON.stringify(['archive-author-v1',grant,'practice','1',original.author,source,1]))
+  const read={...base,dataset:original,source_digest:source,archive_proof:proof}
+  const change={...delta,author:original.author}
+  const next={...original,data_version:'2',records:[...original.records,second]}
+  const expected={...saved,source_digest:sha(JSON.stringify(next))}
+  assert.deepEqual(await service([read,{saved:expected}]).api.appendData(id,source,change),expected)
+  const {api,calls}=service([read])
+  await assert.rejects(api.appendData(id,source,{...change,author:'其他作者'}))
+  assert.deepEqual(calls.map(call=>call.method),['GET'])
+})

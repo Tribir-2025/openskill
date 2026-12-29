@@ -3,14 +3,14 @@ import assert from 'node:assert/strict'
 import {generateKeyPairSync} from 'node:crypto'
 import {database} from './database.ts'
 import {sample} from './standalone.ts'
-import {digest,transaction} from '../src/db.ts'
+import {digest,transaction,type Connection} from '../src/db.ts'
 import {buildApp} from '../src/server.ts'
 import {applicationId} from '../src/accounts/identity.ts'
 import {identity} from '../src/accounts/authorization.ts'
 import {enroll} from '../src/accounts/enroll.ts'
 import {approvedArchive} from '../src/accounts/archive.ts'
 import {linkInTransaction} from '../src/rights/administration.ts'
-import {hostDataset} from '../src/datasets/hosting.ts'
+import {hostDataset,type Dataset,type Review} from '../src/datasets/hosting.ts'
 
 const issuer='https://id.example/realm',audience='https://catalog.example'
 const appName='classroom', now=1800000000
@@ -263,10 +263,11 @@ import {randomBytes} from 'node:crypto'
 import pg from 'pg'
 import type {Pool} from '../src/db.ts'
 import {session} from '../.agents/skills/skillplus/scripts/account.ts'
-import {clamav,scanOne} from '../src/registry/scanner.ts'
+import {clamav,scanOne,report} from '../src/registry/scanner.ts'
 
 // 仅在显式的本机一次性测试库运行，独立模式、受限接口角色和合成原件。
-if(process.env.PGDATABASE==='openskill_test')test('独立数据库中原作者无需个人注册，标准客户端可恢复原解、追加、扫描和回读两版',async t=>{
+if(process.env.PGDATABASE==='openskill_test')for(const signed of [false,true])
+test((signed?'逐题原凭据':'原作者摘要')+'在独立数据库中使用标准客户端恢复、追加、扫描和回读两版',async t=>{
   const {PGHOST:host,PGPORT:port,PGUSER:user}=process.env
   assert.ok(host?.startsWith('/')&&port&&user)
   const schema='os_arch_'+randomBytes(9).toString('hex'),role=schema+'_http'
@@ -309,22 +310,25 @@ if(process.env.PGDATABASE==='openskill_test')test('独立数据库中原作者�
     explanation,answer_explanation:{status:'ready' as const,version:1 as const,original_answer:'B. 三分之二',
       original_explanation:explanation,markdown:'通分后两个分子分别为三和四，相同分母下分子大的分数更大。'}}
   const record={uid:'first',scope:'math',content:'哪一个分数较大？',question}
-  const data={database_id:'fractions',data_version:'v1',author:sourceOwner,records:[record]}
+  const data={database_id:'fractions',data_version:'v1',author:signed?'分数练习社':sourceOwner,records:[record]}
   const archive=sample('math')
   const manifest={skill_id:'math',name:'数学',version:'1',publisher:'分数练习社',category:'business',
     package_digest:digest(archive),sources:[],capabilities:[],dependencies:[],datasets:[
-      {database_id:data.database_id,data_version:data.data_version,author:sourceOwner,actions:['read'],source_digest:digest(data)}]}
+      {database_id:data.database_id,data_version:data.data_version,author:data.author,actions:['read'],source_digest:digest(data)}]}
   await transaction(authority,async db=>{
     await db.query('INSERT INTO authoring_admin(principal_id,active) VALUES ($1,1)',[admin.id])
-    const question_review={reviewer:'second-editor',review_digest:digest('checked'),rights_digest:digest('permitted'),answer_verified:true}
-    await hostDataset(db,{reviewed:true,permitted:true,source_digest:digest(data),
-      quality:[{record_digest:digest(record),complete:true,safe_for_practice:true,question_review}]},data)
+    const question_review=signed?ticketReview(ticket(record.uid)):{reviewer:'second-editor',review_digest:digest('checked'),rights_digest:digest('permitted'),answer_verified:true}
+    const quality={reviewed:true,permitted:true,source_digest:digest(data),
+      quality:[{record_digest:digest(record),complete:true,safe_for_practice:true,question_review}]}
+    await hostDataset(db,quality,data)
+    if(signed)await importedCopy(db,data,quality)
     await db.query('INSERT INTO skill_publisher(skill_id,publisher) VALUES ($1,$2)',['math',manifest.publisher])
     await db.query('INSERT INTO skill_version(skill_id,version,manifest,manifest_digest,archive) VALUES ($1,$2,$3,$4,$5)',
       ['math','1',JSON.stringify(manifest),digest(manifest),archive])
     await db.query('INSERT INTO publication VALUES ($1,$2,$3,$4,$5,$6,1)',['math-channel',appName,'learn','math','1',digest(manifest)])
   })
-  const approval={mode:'archive-v1' as const,issuer,admin,owner,evidence_digest:digest('historical-proof'),
+  const mode=signed?{mode:'archive-receipts-v1' as const,source_digest:digest(data),receipts:[ticket(record.uid)]}:{mode:'archive-v1' as const}
+  const approval={...mode,issuer,admin,owner,evidence_digest:digest('historical-proof'),
     historical_owner:sourceOwner,record_count:1,publisher:manifest.publisher,
     selection:{channel:'math-channel',app:appName,purpose:'learn',skill_id:'math',version:'1',package_digest:digest(archive)},
     manifest_digest:digest(manifest),database_id:data.database_id,data_version:data.data_version}
@@ -370,7 +374,7 @@ if(process.env.PGDATABASE==='openskill_test')test('独立数据库中原作者�
   assert.equal(current.head_id,next.id)
   assert.equal(current.pending_append,null)
   assert.equal(setup(`SELECT COUNT(*) FROM ${schema}.hosted_dataset`),'1')
-  assert.equal(setup(`SELECT COUNT(*) FROM ${schema}.dataset_review`),'0')
+  assert.equal(setup(`SELECT COUNT(*) FROM ${schema}.dataset_review`),signed?'1':'0')
 })
 
 test('超过标识长度的原题内容仍可按完整原件摘要恢复',async t=>{
@@ -381,4 +385,169 @@ test('超过标识长度的原题内容仍可按完整原件摘要恢复',async 
   const restored=await f.request('operator',root+'/recover',{reviewed:preview.value.review_digest})
   assert.equal(restored.status,200)
   assert.deepEqual((await f.request('operator',root+'/datasets/'+restored.value.saved.id)).value.dataset,f.dataset)
+})
+
+// 旧导入器曾按署名保存原件。合成两批已审题，权属取自原来的逐题审核记录。
+function ticket(uid:string,extra:Record<string,string>|null=null){
+  return {batch:digest('edition'),manifest:digest(['volume',uid]),receipt:digest(['checked',uid]),
+    scope:{complete:true},extra,uids_digest:digest([uid])}
+}
+function ticketReview(value:ReturnType<typeof ticket>,proof=sourceOwner){
+  return {reviewer:'original-editor',review_digest:digest(['review',value.receipt]),answer_verified:true,
+    rights_digest:digest([value.batch,proof,value.manifest,value.receipt,value.scope,value.extra])}
+}
+async function importedCopy(db:Connection,data:Dataset,review:Review){
+  const row={id:'legacy-copy',owner_id:data.author,source_digest:digest(data),archive:JSON.stringify(data),
+    scan:'clean',engine:'test',scanned_at:now}
+  const scanned=report(row)
+  const approval=digest(['dataset-review-v1','original-review',row.id,row.owner_id,row.source_digest,scanned])
+  await db.query(`INSERT INTO private_dataset(id,owner_id,database_id,data_version,source_digest,archive,
+    scan,next_scan,engine,scanned_at,scan_digest) VALUES($1,$2,$3,$4,$5,$6,'clean',0,$7,$8,$9)`,
+    [row.id,row.owner_id,data.database_id,data.data_version,row.source_digest,row.archive,row.engine,now,scanned])
+  await db.query('INSERT INTO dataset_head VALUES ($1,$2,$3)',[row.owner_id,data.database_id,row.id])
+  await db.query(`INSERT INTO dataset_review(id,private_id,review_digest,submitted_by,submitted_at,state,reviewer,
+    decided_at,quality_digest) VALUES ('original-review',$1,$2,'archive-import',1,'approved','independent',2,$3)`,
+    [row.id,approval,digest(review)])
+}
+async function imported(mixed=false,reviewer='original-editor'){
+  const {pool,sqlite}=database()
+  const app=buildApp(pool,hosts,()=>now*1000,undefined,{config,resolve:async k=>sessions[k]})
+  const publisher='分数练习社'
+  const data:Dataset={database_id:'prior',data_version:'edition-a',author:publisher,records:['a','b'].map((uid,n)=>({
+    uid,scope:'fractions',content:n?'下列哪个分数最小？':'下列哪个分数较大？',
+    question:{format:'choice-v1',type:'single_choice',difficulty:'easy',topic_path:['数学','分数'],
+      options:[{id:'A',text:'二分之一'},{id:'B',text:'三分之二'}],correct_ids:[n?'A':'B'],
+      origin_sha256:digest(['source',uid]),locator:'第 '+(n+1)+' 题',authority_digest:digest(['answer',uid])}
+  }))}
+  const first=ticket('a'),second=ticket('b',{group:'reprint',confirmation:digest('proof')})
+  const receipts=[first,second]
+  const review={source_digest:digest(data),reviewed:true,permitted:true,quality:data.records.map((r,i)=>({
+    record_digest:digest(r),complete:true,safe_for_practice:true,
+    question_review:{...ticketReview(receipts[i],mixed&&i===1?digest('unrelated'):sourceOwner),reviewer}}))}
+  await transaction(pool,async db=>{
+    await hostDataset(db,review,data)
+    await importedCopy(db,data,review)
+  })
+  const archive=sample('math')
+  const manifest={skill_id:'math',name:'数学',version:'1',publisher,category:'business',
+    package_digest:digest(archive),sources:[],capabilities:[],dependencies:[],datasets:[
+      {database_id:data.database_id,data_version:data.data_version,author:publisher,actions:['read'],source_digest:digest(data)}]}
+  sqlite.prepare('INSERT INTO authoring_admin(principal_id,active) VALUES (?,1)').run(admin.id)
+  sqlite.prepare('INSERT INTO skill_publisher VALUES (?,?)').run('math',publisher)
+  sqlite.prepare('INSERT INTO skill_version(skill_id,version,manifest,manifest_digest,archive) VALUES (?,?,?,?,?)')
+    .run('math','1',JSON.stringify(manifest),digest(manifest),archive)
+  sqlite.prepare('INSERT INTO publication VALUES (?,?,?,?,?,?,?)').run('math-channel',appName,'learn','math','1',digest(manifest),1)
+  const approval={mode:'archive-receipts-v1' as const,issuer,admin,owner,evidence_digest:digest('recorded-approval'),
+    historical_owner:sourceOwner,record_count:2,publisher,receipts,source_digest:digest(data),
+    selection:{channel:'math-channel',app:appName,purpose:'learn',skill_id:'math',version:'1',package_digest:digest(archive)},
+    manifest_digest:digest(manifest),database_id:data.database_id,data_version:data.data_version}
+  async function register(change:object={}){
+    const req={...approval,...change}
+    const preview=await enroll(pool,issuer,{...req,confirmed:false},hosts)
+    const confirmed=await enroll(pool,issuer,{...req,confirmed:true,reviewed:preview.review_digest},hosts)
+    assert.ok('grant_id' in confirmed)
+    return confirmed.grant_id
+  }
+  async function request(grant:string,route:string,body?:object){
+    const r=await app.inject({method:body?'POST':'GET',url:'/v1/admin/archives/'+grant+route,
+      headers:{authorization:'Bearer operator'},...(body?{payload:body}:{})})
+    return {status:r.statusCode,value:r.json()}
+  }
+  return {app,sqlite,pool,data,approval,register,request}
+}
+
+test('原署名库逐题复算两批权属，旧审批、托管原件与发布身份不变',async t=>{
+  const f=await imported();t.after(()=>f.app.close())
+  const frozen=()=>['private_dataset','dataset_review','hosted_dataset','dataset_record','skill_version'].map(
+    tab=>digest(f.sqlite.prepare('SELECT * FROM '+tab+(tab==='private_dataset'?" WHERE id='legacy-copy'":'')).all()))
+  const before=frozen()
+  const grant=await f.register()
+  assert.equal(await f.register({receipts:[...f.approval.receipts].reverse()}),grant)
+  assert.equal((await f.request(grant,'/datasets')).value.items.length,0)
+  const view=await f.request(grant,'/recover',{})
+  assert.equal(view.status,200)
+  const {database_id,data_version,author}=f.data
+  const proof=digest(['archive-author-v1',grant,database_id,data_version,author,digest(f.data),2])
+  assert.equal(view.value.archive_proof,proof)
+  assert.equal(view.value.review_digest,digest(['recover-receipts-v1',grant,proof]))
+  assert.equal((await f.request(grant,'/recover',{reviewed:digest(['recover-archive-v1',grant,digest(f.data)])})).status,409)
+  const saved=await f.request(grant,'/recover',{reviewed:view.value.review_digest})
+  assert.equal(saved.status,200)
+  const id=saved.value.saved.id
+  const original=await f.request(grant,'/datasets/'+id)
+  assert.deepEqual(original.value.dataset,f.data)
+  assert.equal(original.value.archive_proof,proof)
+  assert.equal((await f.request(grant,'/datasets/legacy-copy')).status,404)
+  assert.equal(f.sqlite.prepare('SELECT owner_id FROM private_dataset WHERE id=?').get(id)?.owner_id,appOwner)
+  assert.deepEqual(frozen(),before)
+  assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM principal_link').get()?.n,0)
+})
+
+test('署名、手填历史摘要或混合权属都不能代替逐题凭据',async t=>{
+  const f=await imported();t.after(()=>f.app.close())
+  const [a,b]=f.approval.receipts
+  const stranger={...owner,subject:'other'}
+  for(const change of [
+    {mode:'archive-v1'},{owner:stranger,historical_owner:digest('math-channel:'+stranger.subject)},
+    {source_digest:digest('another')},{receipts:[]},{receipts:[a]},{receipts:[a,a,b]},{receipts:[a,b,ticket('c')]},
+    {receipts:[a,{...b,scope:{complete:false}}]},{receipts:[a,{...b,extra:null}]},
+    {receipts:[a,{...b,uids_digest:a.uids_digest}]},{receipts:[a,{...b,receipt:digest('other')}]},
+    {receipts:[a,{...b,rights_digest:ticketReview(b).rights_digest}]},{publisher:'other'}
+  ])await assert.rejects(f.register(change))
+  assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM dataset_archive_grant').get()?.n,0)
+  const g=await imported(true);t.after(()=>g.app.close())
+  await assert.rejects(g.register())
+})
+
+test('审批与原私版变更、中途撤权及同号无关私版都阻断署名库访问',async t=>{
+  for(const sql of [
+    "UPDATE dataset_review SET state='rejected'",
+    "UPDATE dataset_review SET quality_digest='stale'",
+    "UPDATE dataset_review SET review_digest='stale'",
+    "UPDATE private_dataset SET scan='infected'",
+    "UPDATE private_dataset SET archive='{}'",
+    "DELETE FROM dataset_head",
+    "UPDATE dataset_record SET quality_digest='changed' WHERE position=1",
+    "UPDATE dataset_archive_grant SET active=0",
+    "INSERT INTO verified_publisher(publisher,principal_id,platform,active) VALUES ('分数练习社','other',0,1)",
+    "INSERT INTO principal_link VALUES ('classroom','stable-origin-subject',2,'other',1)",
+    "INSERT INTO private_dataset SELECT 'foreign','other',database_id,data_version,source_digest,archive,scan,next_scan,lease,engine,scanned_at,scan_digest FROM private_dataset",
+    "INSERT INTO private_dataset SELECT 'unrelated','"+appOwner+"',database_id,'other','other',archive,scan,next_scan,lease,engine,scanned_at,scan_digest FROM private_dataset"
+  ]){
+    const f=await imported();t.after(()=>f.app.close())
+    const grant=await f.register()
+    const preview=await f.request(grant,'/recover',{})
+    assert.equal(preview.status,200)
+    f.sqlite.exec(sql)
+    for(const reply of [await f.request(grant,'/datasets'),await f.request(grant,'/recover',{reviewed:preview.value.review_digest})])
+      assert.ok([403,404,409].includes(reply.status),sql+' '+reply.status)
+    assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM delegated_action WHERE action='dataset.save'").get()?.n,0)
+  }
+})
+
+test('原审批和逐题审核均须独立于原件经办人、当前经办人和目标主体',async t=>{
+  for(const reviewer of [sourceOwner,appOwner,admin.id]){
+    const f=await imported(false,reviewer);t.after(()=>f.app.close())
+    await assert.rejects(f.register())
+  }
+  for(const actor of ['independent','original-editor']){
+    const f=await imported();t.after(()=>f.app.close())
+    const grant=await f.register()
+    f.sqlite.prepare(`INSERT INTO delegated_action(id,operator_id,owner_id,client,action,private_id,acted_at)
+      VALUES ('original-action',?,?,'archive-import',?,'legacy-copy',1)`)
+      .run(actor,f.data.author,actor==='independent'?'dataset.save':'dataset.commit')
+    assert.equal((await f.request(grant,'/datasets')).status,409)
+    await assert.rejects(f.register())
+  }
+})
+
+test('署名库预览拒绝已撤销或证据不同的原审批，不持久化原始批次',async t=>{
+  const f=await imported();t.after(()=>f.app.close())
+  const grant=await f.register()
+  const value=JSON.parse(String(f.sqlite.prepare('SELECT approval FROM dataset_archive_grant').get()?.approval))
+  assert.deepEqual(Object.keys(value.receipts).sort(),['original','rights'])
+  const preview=(change:object)=>enroll(f.pool,issuer,{...f.approval,...change,confirmed:false},hosts)
+  await assert.rejects(preview({evidence_digest:digest('unrelated evidence')}))
+  f.sqlite.prepare('UPDATE dataset_archive_grant SET active=0 WHERE grant_id=?').run(grant)
+  await assert.rejects(preview({}))
 })

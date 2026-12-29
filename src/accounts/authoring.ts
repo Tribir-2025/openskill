@@ -3,6 +3,7 @@ import {digest,requireThat,transaction,type Connection,type Pool} from '../db.ts
 import {authenticate,permit,type Accounts,type Actor} from './authorization.ts'
 import {identify,lockIdentity} from './identity.ts'
 import {approvedArchive,type ArchiveGrant} from './archive.ts'
+import type {Dataset} from '../datasets/hosting.ts'
 import type {Trust} from './tickets.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router,Request,Auth} from '../routes.ts'
@@ -185,7 +186,7 @@ export async function independentReviewer(db:Connection,id:string,reviewer:strin
   requireThat(!rows.length,'请由未经办此版本的其他管理员审核')
 }
 
-type Work=(db:Connection,user:Actor,req:Request,operator?:string,grant?:ArchiveGrant)=>Promise<unknown>
+type Work=(db:Connection,user:Actor,req:Request,operator?:string,grant?:ArchiveGrant,dataset?:Dataset)=>Promise<unknown>
 export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
   return (permission:string,work:Work,delegated?:string)=>async(req:Request)=>{
@@ -204,9 +205,12 @@ export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>num
       permit(user,'authoring:delegate',clock)
       let owner=input.params.owner
       let grant:ArchiveGrant|undefined
+      let dataset:Dataset|undefined
       if(input.params.grant!==undefined){
         requireThat(user.role==='admin'&&accounts?.config,invalid)
-        grant=await approvedArchive(db,accounts.config.issuer,user.id,input.params.grant,trust)
+        const verified=await approvedArchive(db,accounts.config.issuer,user.id,input.params.grant,trust)
+        grant=verified.grant
+        dataset=verified.dataset
         owner=grant.owner_id
       }else{
         requireThat(typeof owner==='string' && /^[0-9a-f]{64}$/.test(owner),'请核对目标作者的主体标识',400)
@@ -219,7 +223,7 @@ export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>num
       // 仅下方显式注册的私库操作可选作者，鉴权、限流、留痕始终使用经办人。
       const action=delegated==='dataset.append'?String((input.body as Row)?.action):''
       if(delegated==='dataset.append')requireThat(typeof (input.body as Row)?.action==='string' && ['part','status','commit','cancel'].includes(action),'仅允许追加或取消本人代办的增量')
-      const result=await work(db,{...user,id:owner},input,user.id,grant) as Row
+      const result=await work(db,{...user,id:owner},input,user.id,grant,dataset) as Row
       const operation=delegated==='dataset.restore'?(result.saved?'dataset.save':'dataset.inspect'):delegated
       const saved=result.saved as Row|undefined
       const privateId=saved?.id??result.id??input.params.id??null

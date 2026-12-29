@@ -5,7 +5,7 @@ import {containsSecret,secretPatterns} from '../registry/checks.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router} from '../routes.ts'
 import type {Trust} from './tickets.ts'
-import {archivedDataset,type ArchiveGrant} from './archive.ts'
+import {archivedDataset,archiveAuthor,grantId,type ArchiveGrant} from './archive.ts'
 import {permit,type Accounts} from './authorization.ts'
 import {after,createAccess,fields,page,privateRoutes,independentReviewer} from './authoring.ts'
 
@@ -130,7 +130,7 @@ async function validateDataset(owner:string,input:unknown) {
   return {database_id,data_version,source,archive}
 }
 export async function savePrivateDataset(db:Connection,owner:string,input:unknown,at:number,createOnly=false,grant?:ArchiveGrant) {
-  const {database_id,data_version,source,archive}=await validateDataset(grant?.historical_owner??owner,input)
+  const {database_id,data_version,source,archive}=await validateDataset(grant?archiveAuthor(grant):owner,input)
   if(grant)requireThat(grant.owner_id===owner&&grant.database_id===database_id,missing,404)
   const {rows:[previous]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2 FOR UPDATE',[owner,database_id])
   const {rows:[added]}=await db.query(`INSERT INTO private_dataset(id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan)
@@ -158,7 +158,7 @@ function summary(row:Row) {
 function original(row:Row,grant?:ArchiveGrant) {
   if(grant)requireThat(row.owner_id===grant.owner_id&&row.database_id===grant.database_id,missing,404)
   const data:Dataset=JSON.parse(String(row.archive))
-  requireThat(data.author===(grant?.historical_owner??row.owner_id) && data.database_id===row.database_id && data.data_version===row.data_version &&
+  requireThat(data.author===(grant?archiveAuthor(grant):row.owner_id) && data.database_id===row.database_id && data.data_version===row.data_version &&
     digest(data)===row.source_digest,'原件已变化，请重新核对数据版本',409)
   return data
 }
@@ -206,7 +206,7 @@ async function checkDelegatedDataset(db:Connection,owner:string,databaseId:strin
     COUNT(*) FILTER (WHERE h.data_version=$3)>0 AS occupied
     FROM hosted_dataset h LEFT JOIN private_dataset p ON p.owner_id=$2
       AND p.database_id=h.database_id AND p.data_version=h.data_version
-    WHERE h.database_id=$1`,[databaseId,owner,version,grant?.historical_owner??owner])
+    WHERE h.database_id=$1`,[databaseId,owner,version,grant?archiveAuthor(grant):owner])
   requireThat(!state.other_author,'请核对库号和已托管题库的作者',409)
   requireThat(!state.missing_source && !state.changed_source,'请先核对作者私库中与托管版本一致的原件',409)
   requireThat(!state.occupied,'此版本号已经使用，请选择新版本',409)
@@ -246,7 +246,8 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
     parts>0 && parts<=192 && typeof delta_digest==='string' && /^[a-f0-9]{64}$/.test(delta_digest) &&
     !containsSecret(data_version),bad,400)
   requireThat(base.database_id===database_id && base.source_digest===base_digest && base.data_version!==data_version,stale,409)
-  const key=digest([...(operator?['delegated-append-v1',operator]:['append-v1']),owner,id,base_digest,database_id,data_version,delta_digest,parts])
+  const key=digest([...(operator?['delegated-append-v1',operator]:['append-v1']),
+    ...(grant?.receipts?[grantId(grant)]:[]),owner,id,base_digest,database_id,data_version,delta_digest,parts])
   if(action!=='part')requireThat(!Object.hasOwn(input,'records') && !Object.hasOwn(input,'index'),bad,400)
   // 老库只有一个版本时可直接承接。多个历史版本的先后关系不能从 UUID 推断。
   await db.query(`INSERT INTO dataset_head(owner_id,database_id,private_id)
@@ -256,7 +257,10 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
   const {rows:[prior]}=await db.query('SELECT result_id FROM dataset_append_receipt WHERE operation=$1',[key])
   if(prior){
     requireThat(action!=='cancel','此操作已保存，不能取消',409)
-    return {saved:summary(await mine(db,owner,String(prior.result_id)))}
+    const saved=await mine(db,owner,String(prior.result_id))
+    requireThat(saved.database_id===database_id&&(saved.id===base.id||saved.data_version===data_version),stale,409)
+    if(grant)original(saved,grant)
+    return {saved:summary(saved)}
   }
   requireThat(head?.private_id===id,stale,409)
   const occupied=await db.query('SELECT id FROM private_dataset WHERE owner_id=$1 AND database_id=$2 AND data_version=$3',
@@ -272,7 +276,7 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
     const {index,records}=input
     requireThat(typeof index==='number' && Number.isInteger(index) && index>=0 && index<parts &&
       Array.isArray(records) && records.length>0 && records.every(r=>label(r?.uid)),bad,400)
-    const author=grant?.historical_owner??owner
+    const author=grant?archiveAuthor(grant):owner
     const {archive}=await validateDataset(author,{database_id,data_version,author,records})
     requireThat(Buffer.byteLength(archive)<=256*1024,'每片不能超过 256 KiB',413)
     const {rows:[chunk]}=await db.query(`INSERT INTO dataset_append_part(base_id,part_no,operation,archive)
@@ -311,21 +315,30 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
   return {saved}
 }
 
+function archiveProof(grant:ArchiveGrant|undefined,data:Dataset){
+  if(!grant?.receipts)return {}
+  return {archive_proof:digest(['archive-author-v1',grantId(grant),data.database_id,data.data_version,
+    data.author,digest(data),data.records.length])}
+}
+
 export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust) {
   const access=createAccess(pool,accounts,clock,trust)
   const library=privateRoutes(app,access)
-  app.post('/v1/admin/archives/:grant/recover',access('dataset:read',async(db,user,request,operator,grant)=>{
+  app.post('/v1/admin/archives/:grant/recover',access('dataset:read',async(db,user,request,operator,grant,verified)=>{
     requireThat(grant && operator,'请核对本机审批及管理员身份')
     fields(request.body,[],['reviewed'])
     const {reviewed}=request.body
-    const {database_id,data_version,source_digest,record_count,historical_owner:author}=grant
-    const review_digest=digest(['recover-archive-v1',request.params.grant,source_digest])
+    const {database_id,data_version,source_digest,record_count}=grant
+    const author=archiveAuthor(grant)
+    const data=verified??await archivedDataset(db,grant)
+    const proof=archiveProof(grant,data)
+    const review_digest=proof.archive_proof?digest(['recover-receipts-v1',request.params.grant,proof.archive_proof]):
+      digest(['recover-archive-v1',request.params.grant,source_digest])
     if(reviewed!==undefined){
       permit(user,'dataset:write',clock)
       requireThat(reviewed===review_digest,'请重新核对本次原库恢复摘要',409)
     }
-    const data=await archivedDataset(db,grant)
-    const preview={database_id,data_version,source_digest,record_count,review_digest,author}
+    const preview={database_id,data_version,source_digest,record_count,review_digest,author,...proof}
     const keys=[user.id,database_id]
     const {rows:copies}=await db.query('SELECT * FROM private_dataset WHERE owner_id=$1 AND database_id=$2 LIMIT 2 FOR SHARE',keys)
     const {rows:[head]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2 FOR SHARE',keys)
@@ -364,7 +377,8 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
       WHERE private_id=$1 ORDER BY submitted_at DESC,id LIMIT 25`,[r.params.id])
     const {rows:[head]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2',[u.id,String(row.database_id)])
     const {rows:[batch]}=await db.query('SELECT operation FROM dataset_append_part WHERE base_id=$1 LIMIT 1',[r.params.id])
-    return {...summary(row),dataset:original(row,grant),reviews:rows,head_id:head?.private_id??null,pending_append:batch?.operation??null}
+    const dataset=original(row,grant)
+    return {...summary(row),dataset,...archiveProof(grant,dataset),reviews:rows,head_id:head?.private_id??null,pending_append:batch?.operation??null}
   })
   app.post('/v1/me/datasets/:id/submit',access('dataset:submit',async(db,u,r)=>{
     fields(r.body,['source_digest'])
