@@ -188,6 +188,22 @@ async function approve(db:Connection,data:Dataset,reviewer:string,input:unknown)
   await hostDataset(db,input as Review,data)
 }
 
+// 私库可有尚未托管的版本。已托管库至少要有一份私有原件，所有同版本原件的摘要都须一致。
+async function checkDelegatedDataset(db:Connection,owner:string,databaseId:string,version:string) {
+  const {rows:[state]}=await db.query(`SELECT
+    EXISTS (SELECT 1 FROM dataset_publisher WHERE database_id=$1 AND author<>$2)
+      OR COUNT(*) FILTER (WHERE h.author<>$2)>0 AS other_author,
+    COUNT(*)>0 AND COUNT(p.id)=0 AS missing_source,
+    COUNT(*) FILTER (WHERE p.source_digest<>h.source_digest)>0 AS changed_source,
+    COUNT(*) FILTER (WHERE h.data_version=$3)>0 AS occupied
+    FROM hosted_dataset h LEFT JOIN private_dataset p ON p.owner_id=$2
+      AND p.database_id=h.database_id AND p.data_version=h.data_version
+    WHERE h.database_id=$1`,[databaseId,owner,version])
+  requireThat(!state.other_author,'请核对库号和已托管题库的作者',409)
+  requireThat(!state.missing_source && !state.changed_source,'请先核对作者私库中与托管版本一致的原件',409)
+  requireThat(!state.occupied,'此版本号已经使用，请选择新版本',409)
+}
+
 // 分片属于指定作者的某一份基线。只在完整合并通过后生成一份新的待扫描原件。
 async function append(db:Connection,owner:string,id:string,input:unknown,at:number,operator?:string) {
   const bad='请核对追加操作、基线与分片信息'
@@ -241,6 +257,7 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
   requireThat(rows.every(row=>row.operation===key),busy,409)
   const clear=()=>db.query('DELETE FROM dataset_append_part WHERE base_id=$1',[id])
   if(action==='cancel'){await clear();return {cancelled:true}}
+  if(operator)await checkDelegatedDataset(db,owner,database_id,data_version)
   if(action==='status')return {received:rows.map(r=>r.part_no)}
   if(action==='part'){
     const {index,records}=input
@@ -297,6 +314,7 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
       requireThat(label(input?.database_id) && label(input?.data_version),invalid,400)
       const {rows}=await db.query('SELECT data_version FROM private_dataset WHERE owner_id=$1 AND database_id=$2',[u.id,String(input.database_id)])
       requireThat(!rows.length || rows.some(v=>v.data_version===input.data_version),'已有题库请在核对基线后追加',409)
+      if(!rows.length)await checkDelegatedDataset(db,u.id,input.database_id,input.data_version)
     }
     return savePrivateDataset(db,u.id,r.body,clock(),!!operator)
   })

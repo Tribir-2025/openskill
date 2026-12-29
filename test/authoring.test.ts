@@ -294,6 +294,7 @@ test('拒绝游客时给出可信网址和登录步骤，不能通过 Host 污�
     headers:{host:'attacker.invalid',authorization:user},payload:{}})
   assert.equal(blocked.json().login_url,audience+'/login')
   assert.match(blocked.json().message,/注册.*登录.*Agent/)
+  assert.match(blocked.json().message,/受信应用.*无需.*注册.*已有账号.*原账号.*关联/)
   for(const [path,token] of [['me/datasets','Guest '+guest()],['me/datasets','bogus'],['me/skills','bogus']]){
     const result=await req(token,path,token==='bogus'?undefined:{})
     assert.equal(result.data.login_url,audience+'/login')
