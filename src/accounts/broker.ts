@@ -73,14 +73,24 @@ async function accountSettings(call:(path:string)=>Promise<Row|undefined>,realm:
   return {consolePath,additions,proofs:proofs.sort()}
 }
 
-export async function configureLogin(site:Site,input:Input,send:typeof fetch=fetch){
+export async function configureLogin(site:Site,input:Input,send:typeof fetch=fetch,localAdmin=false){
   const service=address(site.issuer),b=site.broker
   const realm=/^(.*)\/realms\/([^/]+)$/.exec(service.pathname)
   requireThat(realm && slug(realm[2]) && realm[2]!=='master' && b && slug(b.alias) && slug(b.clientId) &&
     typeof b.displayName==='string' && /^[^<>\x00-\x1f\x7f]{1,72}$/.test(b.displayName) &&
     typeof input.admin_token==='string' && /^[a-zA-Z0-9._~+/-]+=*$/.test(input.admin_token),invalid)
   address(b.issuer)
-  const root=service.origin+realm[1]+'/admin/realms/'+realm[2]
+  const origin=localAdmin?'http://127.0.0.1:8080':service.origin
+  if(localAdmin){
+    const proxy=Object.entries(process.env).some(([key,value])=>value && /^(?:https?_proxy|all_proxy|node_use_env_proxy)$/i.test(key))
+    requireThat(!proxy && !process.execArgv.includes('--use-env-proxy') &&
+      !process.env.NODE_OPTIONS?.includes('--use-env-proxy'),'请在未使用代理的身份服务网络内执行登记')
+    // 仅供身份服务的专用网络命名空间使用。先无凭据核对同一签发方，禁止跨站跳转。
+    const discovery=await send(origin+service.pathname+'/.well-known/openid-configuration',{
+      redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(10000)})
+    requireThat(discovery.ok && (await discovery.json()).issuer===site.issuer,invalid)
+  }
+  const root=origin+realm[1]+'/admin/realms/'+realm[2]
   async function call(path:string,body?:Row,method=body?'POST':'GET') {
     const response=await send(root+path,{method,redirect:'error',credentials:'omit',cache:'no-store',
       headers:{authorization:'Bearer '+input.admin_token,'content-type':'application/json'},
@@ -124,7 +134,7 @@ export async function configureLogin(site:Site,input:Input,send:typeof fetch=fet
     !changeProfile && !changeUsername
   const plan={callback:site.issuer+'/broker/'+b.alias+'/endpoint',changeUsername,changeProfile,
     accountMappers:additions.map(m=>m.name),ready:loginReady && !additions.length,
-    digest:digest({site,profile,consolePath,proofs,additions,current:[current.registrationEmailAsUsername,current.browserFlow,current.registrationAllowed],
+    digest:digest({site,root,profile,consolePath,proofs,additions,current:[current.registrationEmailAsUsername,current.browserFlow,current.registrationAllowed],
       flow:flowRow?.id,steps,provider:prior?.internalId,enabled:prior?.enabled,mappers})}
   if(input.apply===undefined)return plan
   requireThat(input.apply===plan.digest,'配置已经变化，请重新预览并确认')
@@ -148,7 +158,7 @@ export async function configureLogin(site:Site,input:Input,send:typeof fetch=fet
   return verify()
 
   async function verify(){
-    const verified=await configureLogin(site,{admin_token:input.admin_token},send)
+    const verified=await configureLogin(site,{admin_token:input.admin_token},send,localAdmin)
     requireThat(verified.ready,conflict)
     return verified
   }
@@ -158,7 +168,9 @@ if(import.meta.main){
   try{
     const {accounts}=JSON.parse(readFileSync(new URL('../../application.json',import.meta.url),'utf8'))
     const input=JSON.parse(readFileSync(0,'utf8'))
-    console.log(JSON.stringify(await configureLogin(accounts,input)))
+    const options=process.argv.slice(2)
+    requireThat(!options.length || (options.length===1 && options[0]==='--local-admin'),invalid)
+    console.log(JSON.stringify(await configureLogin(accounts,input,fetch,options.length===1)))
   }catch{
     console.error('登录入口配置未完成，请核对独立身份域、权限和预览结果')
     process.exitCode=1

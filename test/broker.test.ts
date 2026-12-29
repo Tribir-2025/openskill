@@ -221,6 +221,60 @@ test('补第二个映射中断后重新预览，只补缺失的一项，已有�
   assert.equal(r.writes.length,2)
 })
 
+test('管理端口不对外开放时只在显式指定的本机模式连接，用户回调仍使用公开签发方',async t=>{
+  t.mock.property(process,'env',{})
+  const r=realm()
+  const discovery='http://127.0.0.1:8080/identity/realms/demo/.well-known/openid-configuration'
+  let issuer=site.issuer,probes=0,requests=0
+  const local:typeof fetch=async (url,options={})=>{
+    const target=String(url)
+    assert.equal(options.redirect,'error')
+    assert.equal(options.credentials,'omit')
+    if(target===discovery){
+      assert.equal(new Headers(options.headers).has('authorization'),false)
+      assert.ok(!options.body)
+      probes++
+      return Response.json({issuer})
+    }
+    assert.ok(target.startsWith('http://127.0.0.1:8080/identity/admin/realms/demo'))
+    requests++
+    return r.call(target.replace('http://127.0.0.1:8080','https://id.example'),options)
+  }
+  const original=await configureLogin(site,approval,r.call)
+  issuer='https://other.example/realms/demo'
+  await assert.rejects(configureLogin(site,approval,local,true))
+  assert.equal(requests,0)
+  issuer=site.issuer
+  const plan=await configureLogin(site,approval,local,true)
+  assert.equal(plan.callback,original.callback)
+  assert.notEqual(plan.digest,original.digest)
+  await assert.rejects(configureLogin(site,{...approval,apply:original.digest},local,true))
+  assert.equal(r.writes.length,0)
+  const result=await configureLogin(site,{...approval,apply:plan.digest},local,true)
+  assert.ok(result.ready && probes===5 && requests>0)
+  assert.equal(result.callback,site.issuer+'/broker/app/endpoint')
+  assert.equal(r.providers[0].config.issuer,site.broker.issuer)
+})
+
+test('本机管理模式拒绝进程代理设置，不发送身份请求或管理凭据',async t=>{
+  t.mock.property(process,'env',{})
+  async function deniedBeforeDiscovery(){
+    let sent=false
+    await assert.rejects(configureLogin(site,approval,async()=>{sent=true;throw Error()},true),/代理/)
+    assert.equal(sent,false)
+  }
+  for(const name of ['HTTP_PROXY','http_proxy','HTTPS_PROXY','ALL_PROXY','NODE_USE_ENV_PROXY']){
+    process.env[name]=name==='NODE_USE_ENV_PROXY'?'1':'http://proxy.invalid'
+    await deniedBeforeDiscovery()
+    delete process.env[name]
+  }
+  process.env.NODE_OPTIONS='--use-env-proxy'
+  await deniedBeforeDiscovery()
+  delete process.env.NODE_OPTIONS
+  t.mock.property(process,'execArgv',['--use-env-proxy'])
+  await deniedBeforeDiscovery()
+})
+
 test('部署配置缺失、身份服务异常、资料约束不明确时中止，不暴露身份服务响应',async()=>{
   const r=realm()
   await assert.rejects(configureLogin(site,{...approval,admin_token:''},r.call))
