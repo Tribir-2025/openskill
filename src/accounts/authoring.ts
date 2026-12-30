@@ -5,6 +5,7 @@ import {identify,lockIdentity} from './identity.ts'
 import {approvedArchive,type ArchiveGrant} from './archive.ts'
 import type {Dataset} from '../datasets/hosting.ts'
 import type {Trust} from './tickets.ts'
+import {chargeUpload,scope,type Options} from '../context/operations.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router,Request,Auth} from '../routes.ts'
 import type {Manifest,Scope} from '../registry/version.ts'
@@ -187,10 +188,11 @@ export async function independentReviewer(db:Connection,id:string,reviewer:strin
 }
 
 type Work=(db:Connection,user:Actor,req:Request,operator?:string,grant?:ArchiveGrant,dataset?:Dataset)=>Promise<unknown>
-export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust) {
+export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust,strict?:Options) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
   return (permission:string,work:Work,delegated?:string)=>async(req:Request)=>{
     const input={...req,body:structuredClone(req.body),params:structuredClone(req.params),query:structuredClone(req.query)}
+    if(delegated==='dataset.restore')input.headers={'openskill-archive-receipt':req.headers?.['openskill-archive-receipt']}
     const user=await auth(req)
     permit(user,permission,clock)
     return gate(pool).run(['account',user.id],permission.endsWith(':read')?'read':'write',()=>transaction(pool,async db=>{
@@ -212,9 +214,11 @@ export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>num
         grant=verified.grant
         dataset=verified.dataset
         owner=grant.owner_id
+        if(strict)requireThat(scope(user,strict).same(owner),'access_denied')
       }else{
         requireThat(typeof owner==='string' && /^[0-9a-f]{64}$/.test(owner),'请核对目标作者的主体标识',400)
         requireThat(owner!==user.id,'个人作品请使用本人入口')
+        if(strict)requireThat(scope(user,strict).same(owner),'access_denied')
         // 原应用的历史摘要不是本站个人身份。即使审批失效也不能切回个人代办通道。
         await lockIdentity(db,owner)
         const legacy=await db.query('SELECT 1 FROM dataset_archive_grant WHERE historical_owner=$1 OR grant_id=$1 LIMIT 1 FOR SHARE',[owner])
@@ -245,9 +249,9 @@ export function privateRoutes(app:Router,access:ReturnType<typeof createAccess>)
   }
 }
 
-export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
+export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number,strict?:Options) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
-  const access=createAccess(pool,accounts,clock)
+  const access=createAccess(pool,accounts,clock,undefined,strict)
   app.get('/v1/account',async req=>{
     const user=await auth(req)
     if(user.role==='admin')await transaction(pool,async db=>{
@@ -261,7 +265,11 @@ export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,cl
     return {id:user.id,role:user.role,permissions:user.permissions}
   })
   const library=privateRoutes(app,access)
-  library('post','skills','library:write','skill.save',(db,u,r)=>savePrivateSkill(db,u,r.body,clock()))
+  library('post','skills','library:write','skill.save',async(db,u,r)=>{
+    const saved=await savePrivateSkill(db,u,r.body,clock())
+    if(strict)await chargeUpload(db,u,strict,saved.id,r.body)
+    return saved
+  })
   library('get','skills','library:read','skill.list',async(db,u,r)=>{
     const {rows}=await db.query('SELECT * FROM private_skill WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT 26',
       [u.id,after(r.query)])
@@ -274,6 +282,7 @@ export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,cl
     const manifest=checked(row)
     if(await isolated(db,manifest))return {id:row.id,skill_id:row.skill_id,version:row.version,
       manifest_digest:row.manifest_digest,isolated:true,reviews:rows}
+    if(strict && !(row.scan==='clean' && row.engine && report(row)===row.scan_digest))return summary(row)
     return {...summary(row),manifest,archive:row.archive,reviews:rows}
   })
   app.post('/v1/me/skills/:id/submit',access('publication:submit',(db,u,r)=>submit(db,u,r.params.id,r.body,clock)))

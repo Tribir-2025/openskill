@@ -61,6 +61,13 @@ test('委托数据必须由目标作者持有',async()=>{
   await api.saveData({author:owner,records:[]})
   assert.equal(mock.paths.at(-1),'/v1/admin/owners/'+owner+'/datasets')
 })
+test('个人上下文不接受委托身份或管理员登录选项',async()=>{
+  const mock=endpoint(['authoring:delegate','library:read'])
+  await assert.rejects(run(['context','bad','--owner',owner],mock.fetcher),/作者标识/)
+  await assert.rejects(run(['context','bad','--admin'],mock.fetcher),/仅登录/)
+  assert.throws(()=>session(origin,mock.fetcher,credentials,owner).context(),/代办/)
+  assert.equal(mock.paths.length,0)
+})
 test('代办数据库写入冲突提示核对原件，保留普通追加指引并隐藏上游回复',async()=>{
   const mock=endpoint(['authoring:delegate','dataset:read','dataset:write'])
   const send:typeof fetch=async (url,options)=>String(url).endsWith('/account')?mock.fetcher(url,options):

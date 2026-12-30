@@ -1,4 +1,5 @@
 import {channel} from '../src/integration.ts'
+import {direct,fixtureRole,loginArgs,newRole} from './postgres-roles.ts'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
@@ -18,7 +19,7 @@ if(process.env.PGDATABASE==='openskill_test') test('独立执行角色可领取�
   const {PGHOST:host,PGPORT:port,PGUSER:user}=process.env
   assert.ok(host && (host.startsWith('/') || host==='127.0.0.1' || host==='::1') && port && user)
   const schema='os_task_'+randomBytes(10).toString('hex')
-  const http=schema+'_api',worker=schema+'_exec',old=schema+'_old'
+  const http=fixtureRole(schema+'_api','http'),worker=fixtureRole(schema+'_exec','worker'),old=fixtureRole(schema+'_old','old')
   const sql=(file:string)=>readFileSync(new URL('../src/'+file,import.meta.url),'utf8')
   const psql=(input:string,...args:string[])=>execFileSync('psql',
     ['-X','-qAt','-v','ON_ERROR_STOP=1','-v','VERBOSITY=verbose','-v','os_schema='+schema,...args],
@@ -29,12 +30,12 @@ if(process.env.PGDATABASE==='openskill_test') test('独立执行角色可领取�
   psql(`BEGIN;
     CREATE SCHEMA ${schema};
     SET LOCAL search_path TO ${schema};
-    CREATE ROLE ${http} NOLOGIN;
-    CREATE ROLE ${worker} NOLOGIN;
-    CREATE ROLE ${old} NOLOGIN;
+    ${newRole(http)}
+    ${newRole(worker)}
+    ${newRole(old)}
     ${sql('schema.sql')}
     COMMIT;`)
-  t.after(()=>{psql(`DROP SCHEMA ${schema} CASCADE; DROP ROLE ${http},${worker},${old};`)})
+  t.after(()=>{psql(`DROP SCHEMA ${schema} CASCADE;`+(direct(http)?'':`DROP ROLE ${http},${worker},${old};`))})
   grantHttp(http)
   assert.throws(()=>grantWorker(http),/多余权限/)
   assert.equal(admin(`SELECT has_column_privilege('${http}','guest_task','result_ref','UPDATE');`),'f')
@@ -49,11 +50,15 @@ if(process.env.PGDATABASE==='openskill_test') test('独立执行角色可领取�
   admin(`REVOKE UPDATE(deadline) ON guest_execution FROM ${worker};`)
   grantWorker(worker)
 
-  const pool=new pg.Pool({host,port:Number(port),user,database:'openskill_test',password:'',max:2,ssl:false,
+  const pools=new Map<string,pg.Pool>()
+  function connection(login:string){
+    if(!pools.has(login))pools.set(login,new pg.Pool({host,port:Number(port),user:login,database:'openskill_test',password:'',max:2,ssl:false,
     application_name:schema,connectionTimeoutMillis:3000,idleTimeoutMillis:3000,statement_timeout:8000,
-    lock_timeout:4000,idle_in_transaction_session_timeout:10000})
+    lock_timeout:4000,idle_in_transaction_session_timeout:10000}))
+    return pools.get(login)!.connect()
+  }
   const asRole=(role?:string):Pool=>({async connect(){
-    const db=await pool.connect()
+    const db=await connection(role && direct(role)?role:user!)
     try {
       await db.query(`RESET ROLE; SET search_path TO ${schema};`+(role?'SET ROLE '+role:''))
       return db
@@ -153,6 +158,7 @@ if(process.env.PGDATABASE==='openskill_test') test('独立执行角色可领取�
       'UPDATE guest_task SET delivery_host=delivery_host',
       'UPDATE guest_execution SET deadline=deadline','UPDATE guest_execution SET manifest_digest=manifest_digest',
       'UPDATE skill_version SET archive=archive','UPDATE skill_version SET isolated=1',
-    ])assert.throws(()=>admin(`BEGIN; SET LOCAL ROLE ${worker}; ${statement}; ROLLBACK;`),/42501/,statement)
-  } finally {await pool.end()}
+    ])assert.throws(()=>psql(`SET search_path TO ${schema}; BEGIN; SET LOCAL ROLE ${worker}; ${statement}; ROLLBACK;`,
+      ...loginArgs(worker)),/42501/,statement)
+  } finally {await Promise.all([...pools.values()].map(pool=>pool.end()))}
 })

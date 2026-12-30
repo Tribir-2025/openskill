@@ -1,5 +1,6 @@
 import type { Handler, Request, Router } from '../routes.ts'
 import {GuestExpired} from '../datasets/guest.ts'
+import {operations,schema} from '../../.agents/skills/skillplus/scripts/bundles.ts'
 import {targetFields} from '../rights/guest.ts'
 import {signIn,guestId} from '../accounts/authorization.ts'
 import {AccountRequired} from '../accounts/identity.ts'
@@ -28,7 +29,7 @@ function allowed(req:Request) {
 }
 
 export function mountMcp(app:Router,handlers:Record<string,Handler>,guide?:string,accountGuide?:string,
-  deadline?:(request:Request)=>number,expiredGuide?:string,canManage?:(request:Request)=>boolean) {
+  deadline?:(request:Request)=>number,expiredGuide?:string,canManage?:(request:Request)=>boolean,context?:Handler) {
   const data=tool('data.query','只读查询已授权的数据与文档',[...version,'operation','capability','input_ref','command'],handlers.manage)
   const loginGuide=guide??signIn
   const tools = [
@@ -69,6 +70,10 @@ export function mountMcp(app:Router,handlers:Record<string,Handler>,guide?:strin
     }
     const header=req.headers?.authorization
     const guest=(!header && guide!==undefined) || (typeof header==='string' && /^Guest /i.test(header))
+    const privateTools:Tool[]=context && typeof header==='string' && header.startsWith('Bearer ') ?
+      operations.map(name=>({name,description:'Private context v2 · '+name,
+        inputSchema:schema(name),
+        run:request=>context({...request,params:{name},query:{requestId:String(id)}})})):[]
     switch (msg.method) {
       case 'initialize': return respond({protocolVersion:protocol,capabilities:{tools:{}},
         serverInfo:{name:'openskill',version:'0.1.0'}})
@@ -81,13 +86,18 @@ export function mountMcp(app:Router,handlers:Record<string,Handler>,guide?:strin
           catch {verified=false}
         }
         const visible=verified?(canManage?.(req)?[...tools,data]:tools):guestId(header)?[...basic,...trials]:basic
-        return respond({tools:visible.map(({name,description,inputSchema})=>({name,description,inputSchema}))})
+        let personal=false
+        if(privateTools.length){
+          try{personal=await context!({params:{name:'list'},query:{},body:{},transport:req})===true}
+          catch{personal=false}
+        }
+        return respond({tools:[...visible,...(personal?privateTools:[])].map(({name,description,inputSchema})=>({name,description,inputSchema}))})
       }
       case 'tools/call': break
       default: return error(-32601,'请使用已声明的方法')
     }
     const trial=trials.find(t=>t.name===msg.params?.name)
-    const selected = trial??(msg.params?.name===data.name&&canManage?.(req)?data:tools.find(t=>t.name===msg.params?.name))
+    const selected = trial??privateTools.find(t=>t.name===msg.params?.name)??(msg.params?.name===data.name&&canManage?.(req)?data:tools.find(t=>t.name===msg.params?.name))
     if(trial ? !guestId(header) : guest && selected && !basic.includes(selected))
       return respond({isError:true,content:[{type:'text',text:loginGuide}]})
     const args = msg.params?.arguments

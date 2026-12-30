@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto'
 import {digest,RequestError,requireThat,type Connection,type Pool} from '../db.ts'
 import {hostDataset,label,questionShape,validateProvenance,type Dataset,type Review} from '../datasets/hosting.ts'
 import {containsSecret,secretPatterns} from '../registry/checks.ts'
+import {chargeUpload,type Options} from '../context/operations.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router} from '../routes.ts'
 import type {Trust} from './tickets.ts'
@@ -213,7 +214,7 @@ async function checkDelegatedDataset(db:Connection,owner:string,databaseId:strin
 }
 
 // 分片属于指定作者的某一份基线。只在完整合并通过后生成一份新的待扫描原件。
-async function append(db:Connection,owner:string,id:string,input:unknown,at:number,operator?:string,grant?:ArchiveGrant) {
+async function append(db:Connection,owner:string,id:string,input:unknown,at:number,operator?:string,grant?:ArchiveGrant,charge?:()=>Promise<unknown>) {
   const bad='请核对追加操作、基线与分片信息'
   const stale='当前版本已变化，请重新读取原库，核对后再追加'
   const busy='此版本已有不同的补充内容，请先恢复或取消原操作'
@@ -223,6 +224,10 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
   const target=[owner,String(base.database_id)]
   const lock=async()=> (await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2 FOR UPDATE',target)).rows[0]
   const special=(input as Row)?.action
+  if(charge && (special==='part'||special==='commit')){
+    const row=await mine(db,owner,id)
+    requireThat(row.scan==='clean' && row.engine && report(row)===row.scan_digest,'请等待原库扫描通过',409)
+  }
   if(special==='select'){
     fields(input,['action','base_digest'])
     requireThat(input.base_digest===base.source_digest,stale,409)
@@ -281,7 +286,8 @@ async function append(db:Connection,owner:string,id:string,input:unknown,at:numb
     requireThat(Buffer.byteLength(archive)<=256*1024,'每片不能超过 256 KiB',413)
     const {rows:[chunk]}=await db.query(`INSERT INTO dataset_append_part(base_id,part_no,operation,archive)
       VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING part_no`,[id,index,key,archive])
-    if(!chunk){
+    if(chunk)await charge?.()
+    else{
       const {rows:[old]}=await db.query('SELECT archive FROM dataset_append_part WHERE base_id=$1 AND part_no=$2',[id,index])
       requireThat(old && digest(JSON.parse(String(old.archive)).records)===digest(records),busy,409)
     }
@@ -321,8 +327,8 @@ function archiveProof(grant:ArchiveGrant|undefined,data:Dataset){
     data.author,digest(data),data.records.length])}
 }
 
-export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust) {
-  const access=createAccess(pool,accounts,clock,trust)
+export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust,strict?:Options) {
+  const access=createAccess(pool,accounts,clock,trust,strict)
   const library=privateRoutes(app,access)
   app.post('/v1/admin/archives/:grant/recover',access('dataset:read',async(db,user,request,operator,grant,verified)=>{
     requireThat(grant && operator,'请核对本机审批及管理员身份')
@@ -338,6 +344,9 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
       permit(user,'dataset:write',clock)
       requireThat(reviewed===review_digest,'请重新核对本次原库恢复摘要',409)
     }
+    // 预览和确认可能由不同版本的客户端发出。每次独立协商回执，不以此授权。
+    if(grant.receipts)requireThat(request.headers?.['openskill-archive-receipt']==='archive-author-v1',
+      '请升级 SkillPlus 后重新预览原署名历史库，未执行恢复',409)
     const preview={database_id,data_version,source_digest,record_count,review_digest,author,...proof}
     const keys=[user.id,database_id]
     const {rows:copies}=await db.query('SELECT * FROM private_dataset WHERE owner_id=$1 AND database_id=$2 LIMIT 2 FOR SHARE',keys)
@@ -349,11 +358,13 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
     }else requireThat(!head,'请核对已有私库的版本',409)
     if(reviewed===undefined)return preview
     const saved=prior?summary(prior):await savePrivateDataset(db,user.id,data,clock(),true,grant)
+    if(strict && !prior)await chargeUpload(db,user,strict,saved.id,data)
     return {...preview,saved}
   },'dataset.restore'))
   library('post','datasets/:id/append','dataset:write','dataset.append',async(db,u,r,operator,grant)=>{
     permit(u,'dataset:read',clock)
-    return append(db,u.id,r.params.id,r.body,clock(),operator,grant)
+    return append(db,u.id,r.params.id,r.body,clock(),operator,grant,
+      strict?()=>chargeUpload(db,u,strict,randomUUID(),r.body):undefined)
   })
   library('post','datasets','dataset:write','dataset.save',async(db,u,r,operator)=>{
     if(operator){
@@ -363,7 +374,9 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
       requireThat(!rows.length || rows.some(v=>v.data_version===input.data_version),'已有题库请在核对基线后追加',409)
       if(!rows.length)await checkDelegatedDataset(db,u.id,input.database_id,input.data_version)
     }
-    return savePrivateDataset(db,u.id,r.body,clock(),!!operator)
+    const saved=await savePrivateDataset(db,u.id,r.body,clock(),!!operator)
+    if(strict)await chargeUpload(db,u,strict,saved.id,r.body)
+    return saved
   })
   library('get','datasets','dataset:read','dataset.list',async(db,u,r,_operator,grant)=>{
     const {rows}=await db.query(`SELECT id,database_id,data_version,source_digest,scan FROM private_dataset
@@ -377,6 +390,7 @@ export function dataLibraryRoutes(app:Router,pool:Pool,accounts:Accounts|undefin
       WHERE private_id=$1 ORDER BY submitted_at DESC,id LIMIT 25`,[r.params.id])
     const {rows:[head]}=await db.query('SELECT private_id FROM dataset_head WHERE owner_id=$1 AND database_id=$2',[u.id,String(row.database_id)])
     const {rows:[batch]}=await db.query('SELECT operation FROM dataset_append_part WHERE base_id=$1 LIMIT 1',[r.params.id])
+    if(strict && !(row.scan==='clean' && row.engine && report(row)===row.scan_digest))return summary(row)
     const dataset=original(row,grant)
     return {...summary(row),dataset,...archiveProof(grant,dataset),reviews:rows,head_id:head?.private_id??null,pending_append:batch?.operation??null}
   })

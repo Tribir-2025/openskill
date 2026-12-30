@@ -127,3 +127,29 @@ Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工
 仓库可见性与数据期限独立。private 只对所有者和团队成员可见，公开目录不收录。public 可公开检索，公开数据默认 open，无需额外授权。仅所有者主动对指定库启用 after_7_days 时，首次有效交付满 7 天后才要求授权。既有受限渠道、章节和付费协议仍单独执行。操作见 [SkillPlus 仓库设置](.agents/skills/skillplus/references/share.md#仓库和数据访问)。
 
 版本分享命令可加 `--dry-run` 核对影响范围。离线打包可以按语言和编号选取 SkillHub 示例，见[操作说明](.agents/skills/skillplus/references/share.md#预检与-skillhub-示例)。
+
+## 私有规则与只读快照
+
+SkillPlus 可从文字任务、个人库中指定版本的 SKILL.md 或结构化规则，结合选定文档与只读快照生成私有包。通过 MCP 锁定并校验后，可分别交给本机授权文本宿主或数值规则解释器。数值模式按公式计算，无法解释正文。未配置文本宿主时仍可私存，文本任务返回未执行。参阅[个人操作](.agents/skills/skillplus/SKILL.md#私有上下文包-v2)和[字段说明](.agents/skills/skillplus/references/host.md#私有上下文接口)。
+
+在已安装冻结依赖的项目根目录运行以下命令。示例仅使用合成身份、内存 SQLite 和临时回环端口。示例扫描器为合成替身，个人原件走 scanOne。真实服务使用独立的本地扫描引擎。勿将示例服务暴露给其他用户。
+
+```sh
+node examples/context.ts
+node examples/context.ts serve
+node examples/text.ts
+node --test test/bundles.test.ts test/text-context.test.ts test/context-operations.test.ts test/skillplus-contract.test.ts
+node examples/legacy.ts
+```
+
+首条命令从零导入课程容量样本并打印逐次结果。serve 单独启动服务，打印入口、来源与两版回执，按 Ctrl+C 停止。用 scripts/bundles.ts 的 mcp(endpoint, 'author') 连接示例，其他合成会话为 other、reader、searcher 和 limited。完整克隆可运行最后一条命令，从冻结的 Git 对象提取历史客户端并对比 v1 契约。
+
+第三条命令将两个普通文本技能存入个人库，按精确版本接入并比较。示例宿主 examples/table-host.mjs 只支持限定语法的列选择、排序、计数和文字替换，不具备通用语言推理能力。它只从标准输入读取一份 JSON，输出含 text 或 unsupported 的 JSON。运行示例需 Node 26。为 buildApp 的 textHost 注入 src/context/text.ts 中的 isolatedHost，入口必须是管理员已审核、只读的本地单文件模块。每次调用为独立进程，禁止联网、写文件和启动子进程。接已有宿主时实现 TextHost.complete(request, signal)，为固定的离线引擎、版本和参数配置唯一 id，遵守取消信号。直接适配器属于可信服务代码，须另行隔离，不能将输入或材料传出，也不接收上传脚本。宿主输入只有原指令、来源、问题、用户输入和材料。计划绑定宿主，答案由评分端保管。报告的 accuracy、coverage 分母均为计划数，executedAccuracy 仅以有证据的已执行次数为分母，分母为零时返回 null。
+
+自定义合成实验可用 `node examples/context.ts compare 文件.json`。文件含 config（见 examples/context.ts 的 example）、cases、attempts 和按 caseId 索引的 answers。评分器单独持有 answers，仅向服务提交题目和输入。计划固定双版本、题集摘要、主体、运行器和时限。逐题交替运行，总分母含缺证和错误。服务计时从租约取包开始，到交付复核结束。工具计时含授权，冷下载单列。拒绝与超时单报，不计成功。结果与题目可能含敏感信息，只在获准环境留存。
+
+本地推理可用 `node examples/model.ts 模型配置.json` 比较私库原件与直接指令，用 `node examples/semantic.ts 编码器配置.json` 比较关键词、概念扩展和向量检索。两者需要管理员预置且校验过的离线组件。详见[配置和演练](OPERATIONS.md#私有上下文运行保障)。
+
+评分端可用 score 第五参数设置 minimumDelta、minimumCoverage、minimumAccuracy、match(actual, expected, caseId) 或以运行号索引的 reviews（accepted 与 note）。先核对服务记录、计划槽、工具参数和引用。缺证不可人工加分。每版 unexecuted 为 total 减 executed，reasons 逐因对账。JSON.stringify(report) 可导出包含逐次记录、版本差异、时延与计量的报告，须按原材料的授权边界保护。用量缺报为 null。答案与人工意见只留在评分端。
+
+升级需先应用同版 src/schema.sql 与 src/runtime-grants.sql，服务部署还需只读提供 SkillPlus 的 scripts 目录。context_object 保存不可变版本，context_policy 单独控制授权。context_plan、context_lease 与 context_event 记录计划、取包、工具摘要和结果。每个执行使用一次性租约，进程异常退出后缺失结果不计分，复测请开新计划。运行前核对日志留存与本机并发资源预算。公开发布与私有执行相互独立。

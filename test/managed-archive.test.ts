@@ -28,9 +28,10 @@ const sessions:Record<string,object>={operator:claim(admin.subject),other:claim(
   ordinary:claim('ordinary','dataset:read dataset:write'),reader:claim(admin.subject,'authoring:delegate dataset:read'),
   weak:{...claim(admin.subject),acr:'1'},expired:{...claim(admin.subject),auth_time:now-301}}
 
-async function fixture(first='比较两个分数的大小。'){
+async function fixture(first='比较两个分数的大小。',context?:Parameters<typeof buildApp>[8]){
   const {pool,sqlite}=database()
-  const app=buildApp(pool,hosts,()=>now*1000,undefined,{config,resolve:async k=>sessions[k]})
+  const app=buildApp(pool,hosts,()=>now*1000,undefined,{config,resolve:async k=>sessions[k]},
+    undefined,undefined,undefined,context)
   for(const id of [admin.id,identity(issuer,'second-operator')])
     sqlite.prepare('INSERT INTO authoring_admin(principal_id,active) VALUES (?,1)').run(id)
   const dataset={database_id:'fractions',data_version:'printed',author:sourceOwner,records:[
@@ -79,6 +80,8 @@ test('已批准的原应用作者可在没有个人登录的情况下由实名�
   assert.equal(preview.value.source_digest,f.source)
   assert.equal(preview.value.record_count,2)
   assert.equal(preview.value.author,sourceOwner)
+  assert.equal(Object.keys(preview.value).length,6)
+  assert.equal(preview.value.review_digest,digest(['recover-archive-v1',grant,f.source]))
   assert.equal(preview.value.saved,undefined)
   assert.equal(preview.value.records,undefined)
   assert.equal(f.count('private_dataset'),0)
@@ -86,6 +89,7 @@ test('已批准的原应用作者可在没有个人登录的情况下由实名�
   assert.equal((await f.request('operator',root+'/recover',{reviewed:'0'.repeat(64)})).status,409)
   const result=await f.request('operator',root+'/recover',confirm)
   assert.equal(result.status,200)
+  assert.equal(Object.keys(result.value).length,7)
   assert.equal(result.value.saved.scan,'pending')
   assert.equal((await f.request('operator',root+'/recover',confirm)).value.saved.id,result.value.saved.id)
   const read=await f.request('operator',root+'/datasets/'+result.value.saved.id)
@@ -268,6 +272,38 @@ import type {Pool} from '../src/db.ts'
 import {session} from '../.agents/skills/skillplus/scripts/account.ts'
 import {clamav,scanOne,report} from '../src/registry/scanner.ts'
 
+test('原库单版摘要在同租户恢复后可列出，只有扫描证明有效才交付原件',async t=>{
+  const f=await fixture(undefined,{tenants:{[admin.id]:'school',[appOwner]:'school'}})
+  t.after(async()=>{await f.app.close();f.sqlite.close()})
+  const grant=await f.register()
+  const send:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input))
+    assert.equal(url.origin,audience)
+    const r=await f.app.inject({method:init?.method==='POST'?'POST':'GET',url:url.pathname+url.search,
+      headers:Object.fromEntries(new Headers(init?.headers)),...(init?.body?{payload:String(init.body)}:{})})
+    return new Response(r.body,{status:r.statusCode})
+  }
+  const client=session(audience,send,{origin:audience,access_token:'operator'},undefined,grant)
+  const preview=await client.restoreData()
+  const {saved}=await client.restoreData(preview.review_digest)
+  assert.equal(saved.scan,'pending')
+  assert.equal(saved.source_digest,f.source)
+  assert.deepEqual(await client.datasets(),{items:[saved],next:null})
+  const path='archives/'+grant+'/datasets/'+saved.id
+  assert.deepEqual(await f.request('operator',path),{status:200,value:saved})
+  await assert.rejects(client.data(saved.id),/原件暂不可取/)
+  assert.equal(await scanOne(f.pool,async()=>({status:'clean',engine:'test'}),()=>now*1000),true)
+  const full=await client.data(saved.id)
+  assert.equal(full.scan,'clean')
+  assert.deepEqual(full.dataset,f.dataset)
+  assert.equal(digest(full.dataset),saved.source_digest)
+  f.sqlite.prepare('UPDATE private_dataset SET scan_digest=NULL WHERE id=?').run(saved.id)
+  assert.deepEqual(await f.request('operator',path),{status:200,value:{...saved,scan:'clean'}})
+  await assert.rejects(client.data(saved.id),/原件暂不可取/)
+  assert.equal(f.count('private_dataset'),1)
+  assert.equal(f.count('context_meter'),1)
+})
+
 // 仅在显式的本机一次性测试库运行，独立模式、受限接口角色和合成原件。
 if(process.env.PGDATABASE==='openskill_test')for(const method of ['hash','batch','frozen'])
 test((method==='frozen'?'冻结课程':method==='batch'?'逐题原凭据':'原作者摘要')+'在独立数据库中使用标准客户端恢复、追加、扫描和回读两版',async t=>{
@@ -416,9 +452,11 @@ async function importedCopy(db:Connection,data:Dataset,review:Review){
     decided_at,quality_digest) VALUES ('original-review',$1,$2,'archive-import',1,'approved','independent',2,$3)`,
     [row.id,approval,digest(review)])
 }
-async function imported(mixed=false,reviewer='original-editor',firstRights?:string,oneBatch=false){
+async function imported(mixed=false,reviewer='original-editor',firstRights?:string,oneBatch=false,
+  context?:Parameters<typeof buildApp>[8]){
   const {pool,sqlite}=database()
-  const app=buildApp(pool,hosts,()=>now*1000,undefined,{config,resolve:async k=>sessions[k]})
+  const app=buildApp(pool,hosts,()=>now*1000,undefined,{config,resolve:async k=>sessions[k]},
+    undefined,undefined,undefined,context)
   const publisher='分数练习社'
   const data:Dataset={database_id:'prior',data_version:'edition-a',author:publisher,records:['a','b'].map((uid,n)=>({
     uid,scope:'fractions',content:n?'下列哪个分数最小？':'下列哪个分数较大？',
@@ -457,11 +495,150 @@ async function imported(mixed=false,reviewer='original-editor',firstRights?:stri
   }
   async function request(grant:string,route:string,body?:object){
     const r=await app.inject({method:body?'POST':'GET',url:'/v1/admin/archives/'+grant+route,
-      headers:{authorization:'Bearer operator'},...(body?{payload:body}:{})})
+      headers:{authorization:'Bearer operator',...(route==='/recover'?{'openskill-archive-receipt':'archive-author-v1'}:{})},
+      ...(body?{payload:body}:{})})
     return {status:r.statusCode,value:r.json()}
   }
   return {app,sqlite,pool,data,approval,register,request}
 }
+
+async function recovery(t:import('node:test').TestContext){
+  const f=await imported(false,undefined,undefined,false,{tenants:{[admin.id]:'school',[appOwner]:'school'}})
+  t.after(async()=>{await f.app.close();f.sqlite.close()})
+  const grant=await f.register()
+  const replies:{status:number,value:Record<string,unknown>}[]=[]
+  function client(format?:string){
+    const send:typeof fetch=async(input,init)=>{
+      const url=new URL(String(input))
+      assert.equal(url.origin,audience)
+      const headers=new Headers(init?.headers)
+      const recover=url.pathname==='/v1/admin/archives/'+grant+'/recover'
+      if(!recover)assert.equal(headers.has('openskill-archive-receipt'),false)
+      else if(format==='')headers.delete('openskill-archive-receipt')
+      else if(format)headers.set('openskill-archive-receipt',format)
+      const r=await f.app.inject({method:init?.method==='POST'?'POST':'GET',url:url.pathname+url.search,
+        headers:Object.fromEntries(headers),...(init?.body?{payload:String(init.body)}:{})})
+      if(recover)replies.push({status:r.statusCode,value:r.json()})
+      return new Response(r.body,{status:r.statusCode})
+    }
+    return session(audience,send,{origin:audience,access_token:'operator'},undefined,grant)
+  }
+  function state(id?:string){
+    const ids=id?[id]:[]
+    const {sqlite}=f
+    assert.deepEqual(sqlite.prepare('SELECT id FROM private_dataset WHERE owner_id=?').all(appOwner).map(r=>r.id),ids)
+    assert.deepEqual(sqlite.prepare('SELECT private_id FROM dataset_head WHERE owner_id=?').all(appOwner).map(r=>r.private_id),ids)
+    assert.deepEqual(sqlite.prepare("SELECT private_id FROM delegated_action WHERE archive_grant=? AND action='dataset.save'")
+      .all(grant).map(r=>r.private_id),ids)
+    assert.deepEqual(sqlite.prepare('SELECT actor,category,state,units,reserved,bytes FROM context_meter').all().map(r=>({...r})),
+      id?[{actor:appOwner,category:'write',state:'done',units:0,reserved:0,bytes:Buffer.byteLength(JSON.stringify(f.data))}]:[])
+  }
+  return {...f,client,state,replies}
+}
+
+const upgrade={status:409,value:{message:'请升级 SkillPlus 后重新预览原署名历史库，未执行恢复'}}
+test('原署名回执协商拒绝未声明和未知格式的预览',async t=>{
+  const f=await recovery(t)
+  for(const format of ['','unknown']){
+    await assert.rejects(f.client(format).restoreData(),/请升级 SkillPlus/)
+    assert.deepEqual(f.replies.splice(0),[upgrade])
+    f.state()
+  }
+})
+
+test('原署名回执协商不能沿用预览端能力，撤权先于格式检查',async t=>{
+  const f=await recovery(t)
+  const view=await f.client().restoreData()
+  assert.equal(f.replies.shift()?.status,200)
+  await assert.rejects(f.client('').restoreData(view.review_digest),/请升级 SkillPlus/)
+  assert.deepEqual(f.replies.splice(0),[upgrade])
+  f.state()
+  f.sqlite.exec('UPDATE dataset_archive_grant SET active=0')
+  for(const format of [undefined,'']){
+    await assert.rejects(f.client(format).restoreData(view.review_digest),/历史库批准范围/)
+    assert.deepEqual(f.replies.splice(0).map(r=>r.status),[403])
+    f.state()
+  }
+})
+
+test('原署名回执协商成功后签收与唯一版本、头、审计和写额度一致',async t=>{
+  const f=await recovery(t)
+  const client=f.client()
+  const view=await client.restoreData()
+  f.state()
+  const result=await client.restoreData(view.review_digest)
+  assert.equal(result.archive_proof,view.archive_proof)
+  assert.equal(result.saved.source_digest,digest(f.data))
+  assert.deepEqual(f.replies.map(r=>r.status),[200,200])
+  f.state(result.saved.id)
+})
+
+test('严格原署名库按扫描证明交付，重复恢复和分片各计一次，撤权即停止',async t=>{
+  const f=await imported(false,undefined,undefined,false,{tenants:{[admin.id]:'school',[appOwner]:'school'},
+    limits:{maxWriteBytes:8192}})
+  t.after(async()=>{await f.app.close();f.sqlite.close()})
+  const grant=await f.register()
+  const send:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input))
+    assert.equal(url.origin,audience)
+    const r=await f.app.inject({method:init?.method==='POST'?'POST':'GET',url:url.pathname+url.search,
+      headers:Object.fromEntries(new Headers(init?.headers)),...(init?.body?{payload:String(init.body)}:{})})
+    return new Response(r.body,{status:r.statusCode})
+  }
+  const client=session(audience,send,{origin:audience,access_token:'operator'},undefined,grant)
+  const meter=()=>f.sqlite.prepare("SELECT COUNT(*) AS n FROM context_meter WHERE actor=? AND category='write' AND state='done'").get(appOwner)?.n
+  const view=await client.restoreData()
+  assert.equal(view.archive_proof,digest(['archive-author-v1',grant,f.data.database_id,f.data.data_version,
+    f.data.author,digest(f.data),f.data.records.length]))
+  const {saved}=await client.restoreData(view.review_digest)
+  assert.deepEqual((await client.restoreData(view.review_digest)).saved,saved)
+  assert.equal(meter(),1)
+  const path='/datasets/'+saved.id
+  assert.equal(saved.scan,'pending')
+  assert.deepEqual(await f.request(grant,path),{status:200,value:saved})
+  await assert.rejects(client.data(saved.id),/原件暂不可取/)
+  const records=[{uid:'c',scope:'fractions',content:'写出一个真分数。'}]
+  const extra=Array.from({length:160},(_,i)=>({uid:'extra-'+i,scope:'fractions',content:'比较两个分数。'}))
+  const part={action:'part',index:0,parts:2,records,database_id:f.data.database_id,data_version:'edition-b',
+    base_digest:saved.source_digest,delta_digest:digest([...records,...extra])}
+  const upload=()=>f.request(grant,path+'/append',part)
+  assert.equal((await upload()).status,409)
+  assert.equal(await scanOne(f.pool,async()=>({status:'clean',engine:'test'}),()=>now*1000),true)
+  const full=await client.data(saved.id)
+  assert.deepEqual(full.dataset,f.data)
+  assert.equal(full.archive_proof,view.archive_proof)
+  for(let i=0;i<2;i++)assert.equal((await upload()).status,200)
+  assert.deepEqual(await f.request(grant,path+'/append',{...part,index:1,records:extra}),
+    {status:403,value:{message:'write_limit'}})
+  assert.deepEqual(f.sqlite.prepare('SELECT part_no FROM dataset_append_part WHERE base_id=?').all(saved.id)
+    .map(row=>row.part_no),[0])
+  assert.equal(meter(),2)
+  f.sqlite.prepare('UPDATE private_dataset SET scan_digest=NULL WHERE id=?').run(saved.id)
+  assert.deepEqual(await f.request(grant,path),{status:200,value:{...saved,scan:'clean'}})
+  await assert.rejects(client.data(saved.id),/原件暂不可取/)
+  f.sqlite.exec('UPDATE dataset_archive_grant SET active=0')
+  assert.equal((await f.request(grant,path)).status,403)
+  assert.equal((await upload()).status,403)
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM context_meter').get()?.n,2)
+})
+
+test('严格原署名库拒绝跨租户预览并在超额时回滚恢复',async t=>{
+  for(const same of [false,true]){
+    const f=await imported(false,undefined,undefined,false,{tenants:{[admin.id]:'school',[appOwner]:same?'school':'other'},
+      limits:{maxWriteBytes:0}})
+    t.after(async()=>{await f.app.close();f.sqlite.close()})
+    const grant=await f.register()
+    const preview=await f.request(grant,'/recover',{})
+    if(same){
+      assert.equal(preview.status,200)
+      assert.deepEqual(await f.request(grant,'/recover',{reviewed:preview.value.review_digest}),
+        {status:403,value:{message:'write_limit'}})
+    }else assert.deepEqual(preview,{status:403,value:{message:'access_denied'}})
+    for(const table of ['private_dataset','dataset_head'])
+      assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM '+table+' WHERE owner_id=?').get(appOwner)?.n,0)
+    assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM context_meter').get()?.n,0)
+  }
+})
 
 test('原署名库逐题复算两批权属，旧审批、托管原件与发布身份不变',async t=>{
   const f=await imported();t.after(()=>f.app.close())

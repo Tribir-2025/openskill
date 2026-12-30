@@ -25,6 +25,15 @@ CREATE TEMP TABLE os_write_access (
   relation name PRIMARY KEY, ins text, upd text
 ) ON COMMIT DROP;
 INSERT INTO pg_temp.os_write_access VALUES
+  ('context_object','*',NULL),
+  ('context_policy','*','state,permissions'),
+  ('context_inspection','*','state,proof,search_index'),
+  ('context_projection','*','permitted'),
+  ('context_guard','*','reason'),
+  ('context_meter','*','finished,units,state'),
+  ('context_plan','*',NULL),
+  ('context_lease','*',NULL),
+  ('context_event','*',NULL),
   ('repository_profile','*','visibility,published,revision'),
   ('repository_member','*','active'),
   ('repository_gate','*','mode'),
@@ -118,7 +127,8 @@ ALTER TABLE offer ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL DEFAULT 0 
 ALTER TABLE guest_execution ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL DEFAULT 0 CHECK(lock_hint=0);
 
 GRANT USAGE ON SCHEMA :"os_schema" TO :"os_runtime";
-GRANT SELECT ON principal_link,dataset_grant,dataset_scope,frozen_grant,binding,operation_receipt,
+GRANT SELECT ON context_inspection,context_projection,context_guard,context_meter,context_object,context_policy,context_plan,context_lease,context_event,
+  principal_link,dataset_grant,dataset_scope,frozen_grant,binding,operation_receipt,
   repository_profile,repository_member,repository_reader,repository_gate,repository_window,
   skill_publisher,skill_version,publication,verified_publisher,review_admin,authoring_admin,dataset_archive_grant,delegated_action,private_skill,publication_review,
   dataset_publisher,hosted_dataset,dataset_record,private_dataset,dataset_review,

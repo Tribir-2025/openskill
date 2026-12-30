@@ -1,4 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto'
+import {BundleError} from './bundles.ts'
 import {selectMethods,withAssist,AssistError} from './assist.ts'
 import {exportDraft,previewDelta} from './share.ts'
 import {AccountError,login,logout,openSession} from './account.ts'
@@ -269,6 +270,16 @@ export async function run(args:string[],send:typeof fetch=fetch){
       (v.cursor===undefined || cmd==='data-mine'),'请核对历史库命令、版本编号和确认摘要')
   }
   check(v.owner===undefined || (['mine','reuse','save','data-mine','data-reuse','data-save','data-append','data-cancel'].includes(cmd) && /^[a-f0-9]{64}$/.test(v.owner) && v.profile),'请核对作者标识和个人会话')
+  if(cmd==='context'){
+    check(positionals.length===2 && id && isAbsolute(id) && v.profile && hash(v.reviewed),'请指定个人会话、请求文件及核对过的 SHA-256')
+    const file=await lstat(id)
+    check(file.isFile() && file.size<=262144,'请检查请求文件')
+    const bytes=await readFile(id)
+    check(sha(bytes)===v.reviewed,'请求已变更')
+    const {name,args}=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))
+    const account=await openSession(originOf(v.origin),send,v.profile,true)
+    return account.context().command(name,args)
+  }
   check(!(v.private && v.public),'--private 和 --public 只能选择一个')
   const visibility=v.private?'private':v.public?'public':undefined
   check(!visibility||cmd==='share','仅分享时选择仓库可见性')
@@ -429,7 +440,7 @@ export async function run(args:string[],send:typeof fetch=fetch){
 if(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   try{console.log(JSON.stringify(await run(process.argv.slice(2))))}
   catch(e){
-    console.error(e instanceof Problem || e instanceof AccountError || e instanceof AssistError?e.message:'操作未完成，请核对命令、目录、网络和版本，若有临时目录请先检查原件')
+    console.error(e instanceof Problem || e instanceof AccountError || e instanceof AssistError || e instanceof BundleError?e.message:'操作未完成，请核对命令、目录、网络和版本，若有临时目录请先检查原件')
     process.exitCode=1
   }
 }

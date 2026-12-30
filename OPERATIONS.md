@@ -126,6 +126,8 @@ node src/operations/preflight.ts web
 
 恢复和回读保留原署名，客户端还要核对逐版本 `archive_proof`。请配套使用已验证该回执的 SkillPlus 包。原 `archive-v1` 仍按原作者摘要及原回执核验，两种模式的输入不可混用。
 
+原署名恢复（含冻结登记）的预览和确认各自协商回执。配套 SkillPlus 在每次恢复请求中发送 `OpenSkill-Archive-Receipt: archive-author-v1`。代理应原样透传，禁止代填。该字段仅声明回执格式，不授予权限。对有效请求，服务端在缺少或不识别该格式时返回 409 和升级提示，不执行恢复。旧包即使能读取版本凭据，也可能没有声明格式，只显示通用核对提示。请同步升级服务端和客户端。遇到历史回执异常先查目标版本、头、审计和写计量，勿重复确认。
+
 #### 冻结课程与批次并存
 
 原逐题权属凭据若按冻结批号、课程审核摘要和有序许可数组生成，需额外核对先前签收的快照。仅本机登记工具支持 `archive-frozen-v1`。指定经办人和受信应用的条件与上文一致。不能用新建清单、署名或申请人提供的散列代替之前独立保存的信任记录。
@@ -164,3 +166,42 @@ node test/postgres.integration.ts --clamd /run/clamav/clamd.ctl
 ## 仓库权限升级
 
 由库所有者在目标架构内执行 src/upgrade-repositories.sql，再应用 src/runtime-grants.sql 和独立任务角色的 src/task-worker-grants.sql，最后重启服务。新库的 src/schema.sql 已包含仓库表。迁移只从唯一、经独立审批且摘要相符的发布记录恢复公开归属，不覆盖已设置的可见性。上线前核对所有已发布技能的归属，若缺失或冲突须暂停并由管理者核实。默认不创建任何七天策略或计时记录。
+
+### 一次性 PostgreSQL 16 角色夹具
+
+仅在新建的 openskill_test 上执行，使用受限 Unix 套接字目录，禁止 TCP。隔离库初始化者先为本次运行生成前缀 fixture_ 加 16 个随机小写十六进制字符。用该前缀分别拼接 _api、_settlement、_http、_worker、_old，预建五个 LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB 角色，不授成员关系，不复用已有角色。仅允许相应测试进程在隔离环境中使用这些登录名，禁止测试进程登录初始化者。测试建表账号是独立非超级用户，仅需该一次性库的所有权及 CREATEROLE，设置 createrole_self_grant=set 用于其他临时角色。PG16 非超级用户自行建角色时会记录 ADMIN 成员关系，严格独立的执行与结算角色必须预建。
+
+将前缀设置在测试进程的 OPENSKILL_TEST_ROLE_PREFIX，PGHOST 指向隔离套接字目录，指定 PGPORT、PGDATABASE 和 PGUSER。运行 `node --test test/postgres.integration.ts test/task-worker-grants.test.ts`，核对 3 项均执行。测试直接以预建角色连接，原有授权检查保持启用。无论进程是否成功，初始化者都须在结束时核对并清除本次五个角色与残留测试模式，关闭并销毁一次性库。不要在共享集群使用此流程。
+
+## 私有上下文运行保障
+
+服务启动时可将 OPENSKILL_CONTEXT_CONFIG 指向管理员保护的本地 JSON 文件。只支持管理员配置的进程。部署前校验依赖、同目录动态库、模型许可、摘要和本地 Python 包集，挂载为只读。运行用户无特权，使用私有临时目录、独立内存和 CPU 限制，拒绝外网，嵌入仅允许回环。模型权重另备，不能随上传包提供。模型路径、命令和链接均不由请求决定。每次生成单独启动进程，当前不支持驻留复用。未配模型仍可保存，未配有效扫描器的材料不能消费。
+
+- tenants 把已验证的主体摘要映射到稳定的租户标识。原库代办须将经办人和已核实的应用主体 `app:v1:…` 映射到同一租户，不能用原作者摘要替代。首次确认恢复按保存的原件计量，预览和重复确认不重复计量。显式映射未列出者拒绝，省略时每个主体单独隔离。跨实例必须使用同一映射、模型、计价和时钟，变更前停流排空，复核旧授权后才可重新启用。旧版本缺少扫描证明时先用本人会话逐版重扫。不提供待扫原件下载。私库上传用已有扫描队列，扫描引擎需有有效本地特征库。示例内存库中的合成 scanner 不能用于真实服务。
+- model 对象也是 examples/model.ts 的输入。提供 executable（llama-completion 绝对路径）、executableSha256、modelPath（本地 ChatML GGUF）、modelSha256、modelName、quantization、contextSize、maxTokens、threads 和 seed。一个可复核组合使用 llama.cpp b13735 与 Qwen2.5-0.5B-Instruct Q4_K_M、上下文 2048、生成 64、双线程、请求种子 1、贪心解码。完整输入不超过 1850 UTF-8 字节。引擎可能自报不同种子，应以逐步记录为准，冲突或缺失表示未确认。计划只可选择 match、all、refuse。拒绝、截断、格式或执行错误不自动重试。材料一律按数据处理。
+- embedding 对象也是 examples/semantic.ts 的输入。Nomic Embed Text v1.5 用 llama-server 与本地 GGUF，提供与 model 相同的四个文件和摘要字段、contextSize、threads、threshold。查询和文档各加一次对应的 search_query 或 search_document 前缀、冒号和空格，再分词并提交令牌 ID。使用平均池化、768 维及 L2 归一化。拒绝预加前缀。每次检索只向新建的回环进程提交当前获准内容，不接收网络地址。
+- 中文编码器用 encoder=bert，executable 改为 Python，modelPath 指向 BGE small zh v1.5 的 safetensors。再给 tokenizerPath、configPath、tokenizerSha256、configSha256、packages（隔离依赖目录）、packagesDigest（由管理员核验的包集清单 SHA-256）。可用 Python 3.12、Transformers 4.52.4、torch 2.7.1 CPU、safetensors 0.5.3、tokenizers 0.21.4。只加载 BertModel，不调用远程代码。查询使用官方检索指令，文档无前缀，最长 512 令牌，超长拒绝，CLS 取 512 维再做 L2 归一化。
+- 两种编码器分别配置余弦阈值 threshold，示例值 0.65 仅供合成校准。纯向量第一名低于阈值或领先不超过 1e-8 时返回空集。混合检索取关键词、显式概念扩展和过线相似度的最大值。术语索引与不可变版本一同写入，向量每次按授权重新计算，每批至多 63 项加一个查询。索引标识覆盖来源、版本、模型和编码配置。无共享明文向量缓存。禁用编码器时 hybrid 会标明退回关键词，已配置引擎故障会报错。重建使用 source.rebuild，先核对版本和扫描状态，再验证不相关查询返回空。回滚要显式锁定旧版，不允许自动选择最新版本。
+- limits 可选示例为 `{"windowMs":60000,"maxOperations":10,"maxWriteBytes":1048576,"budget":1000,"inputRate":1,"outputRate":1,"maxConcurrent":2,"globalConcurrent":4}`。按租户统计成功保存的原件和上下文、执行准入、向量查询，写入字节按持久化输入的 UTF-8 紧凑 JSON 计算，不含审计、数据库开销。授权撤销、取消及状态查询不受消费额度阻挡。每模型步骤按输入、输出分别乘相应整数千令牌费率后向上取整。两步均按完整上下文和输出上限预留。嵌入按输入条数分别预留完整上下文，同次批量返回的总令牌一次结算。仅为测试单位，不代表货币。未知费率或上界拒绝，实际用量缺失、取消、超时或孤立按全额占用。全局准入锁串行核对租户额度和并发，已结算按完成窗口记账，在途跨窗口保留。满额直接拒绝，不排队或自动重试。租户上限低于全局并发可防单租户占满，不承诺严格轮转。
+- 运行前生成一次 operation，保留本地回执。连接中断时先核对原计划槽、操作号及账目，相同身份、参数和操作号才能复用已结算结果。在途请求可以 bundle.cancel，跨进程定期复核。无结果的计划槽保留在分母。隔离故障实例并确认实际工作停止后由管理员在同库调用 src/context/operations.ts 的 recover(pool)。只处理已过期的未结算项，保留全额，另开新计划复测。不要删除租约或补写成功事件。
+
+### 演练与恢复
+
+仅限临时隔离环境，运行以下命令。service 用协议替身测服务开销，model 为实际离线推理，两者分开记录。压力模式接到拒绝后立即发新的业务操作，禁止将其当成同一次重试。每进程单请求，预热不等于模型常驻。检查每档的接纳、拒绝、完成、总耗时、服务耗时、准入、错误和资源。参数依次为类型、配置文件、每档秒数、轮数、路径。all 包括原件、直接、低负载独占和混合。pressure 输出合成操作摘要，核对账目和运行轨迹，验证退载恢复。
+
+```sh
+node examples/faults.ts
+node examples/faults.ts model.json
+node examples/load.ts service - 60 2 all
+node examples/load.ts model model.json 60 2 all
+node examples/pressure.ts model.json continuous 60
+node examples/pressure.ts model.json paced 60
+node examples/pressure.ts model.json burst 60
+node examples/recovery.ts
+```
+
+缺省两台本地服务共享一个临时 SQLite 实例。真库使用前述隔离 PG16 夹具，在 openskill_test 另建空 schema，名称为 openskill_ 加 20 位随机小写十六进制。应用同版建表及权限脚本后，设置 PGHOST 为本机套接字绝对目录、PGDATABASE 为 openskill_test、OPENSKILL_TEST_ROLE_PREFIX 为 fixture_ 加 16 位随机小写十六进制、OPENSKILL_TEST_SCHEMA 为本轮空 schema。两个连接池分别以该前缀的 _api 独立受限登录连接，每池最多四连接。每次使用新 schema 并于演练后清理。正式服务不使用示例身份和扫描替身。
+
+预算到 80% 提醒，用尽拒绝新增消耗。每五秒探测就绪，连续三次失败告警。每分钟至少二十次请求且失败率不低于 5%，连续两个窗口告警。仅向本地受控接收器输出事件类别和时间。普通告警在连续三个健康窗口并人工核账后解除。发现越权、泄露、无证得分、超额或重复扣费，立即阻断受影响租户，可信检测端调用 isolate(pool, tenant, code, options)，使用 privacy、unauthorized、invalid_score、usage_violation 或 duplicate_charge。检查 context_guard 和交付记录，禁止自动解封。外部效果及隐私事故须由独立检查端告知服务。日志不得保留原始凭据、输入、向量、令牌或回答。
+
+升级前和写入期间保留一致快照及独立连续事务日志，另存已确认撤权和计费流水、提交水位、配置、角色、扫描证明、包和模型指纹。只在另一隔离库恢复并重放到确认水位，先核摘要、外键、权限、表行数、计划槽和预留，再验证就绪、原件及直接入口正反例。演练目标为普通数据丢失不超过五分钟，已确认授权撤销和账务零丢失，三十分钟内恢复。recovery 示例验证本地进程崩溃、独立日志、快照和另库恢复，不代替跨主机日志演练。缺件、旧权限、未对账均保持关闭。回切时先停流并封存增量，验证旧服务可读扩展库，只开放已验证的旧接口，禁用不能执行新门禁的入口。保留新表及原日志，清除客户端缓存并重新授权。不得直接覆盖现库。逻辑删除后历史仍保留，受控彻底停用须先撤版、撤权并处理备份保留期，已导出明文不可召回。

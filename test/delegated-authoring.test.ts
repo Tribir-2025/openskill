@@ -21,7 +21,7 @@ const manifest={skill_id:'math',name:'数学',version:'1',category:'business',pu
 const claim=(sub:string,role='admin',scope='authoring:delegate library:read library:write dataset:read dataset:write')=>({
   active:true,token_type:'Bearer',iss:issuer,aud:[audience],sub,client_id:'skillplus',iat:now,exp:now+600,
   auth_time:now,acr:'2',role,scope})
-function setup(){
+function setup(options?:Parameters<typeof buildApp>[8]){
   const {pool,sqlite}=database()
   const users:Record<string,object>={admin:claim('synthetic-admin'),author:claim('synthetic-owner','author','library:read library:write publication:submit dataset:read dataset:write dataset:submit'),
     reviewer:{...claim('synthetic-admin'),client_id:'control',scope:'review:decide'},
@@ -32,7 +32,7 @@ function setup(){
     noRead:claim('synthetic-admin','admin','authoring:delegate library:write'),
     stale:{...claim('synthetic-admin'),auth_time:now-301},weak:{...claim('synthetic-admin'),acr:'1'}}
   const access:Accounts={config,resolve:async token=>users[token]}
-  const app=buildApp(pool,{issuers:{}},()=>now*1000,undefined,access)
+  const app=buildApp(pool,{issuers:{}},()=>now*1000,undefined,access,undefined,undefined,undefined,options)
   sqlite.prepare('INSERT INTO authoring_admin(principal_id,active) VALUES (?,1)').run(actor)
   const req=async(token:string,path:string,payload?:object)=>{
     const result=await app.inject({method:payload===undefined?'GET':'POST',url:'/v1/'+path,
@@ -275,4 +275,32 @@ test('SkillPlus 管理员贯通作者版本、题库分片追加、幂等回读�
   assert.equal((await req('reviewer',review)).status,403)
   assert.equal((await req('reviewer',review+'/decision',input)).status,403)
   assert.equal((await req('independent',review+'/decision',input)).status,200)
+})
+
+test('启用租户隔离后代办只限同租户，待扫只返回状态，重复上传不重扣',async t=>{
+  const {app,req,scan,sqlite}=setup({tenants:{[target]:'group',[actor]:'group',[other]:'outside'}})
+  t.after(()=>app.close())
+  for(const name of ['skills','datasets']){
+    assert.equal((await req('admin','admin/owners/'+other+'/'+name)).status,403)
+  }
+  const path='admin/owners/'+target+'/'
+  const saved=await req('admin',path+'skills',{manifest,archive})
+  assert.equal(saved.status,200)
+  assert.equal((await req('admin',path+'skills',{manifest,archive})).data.id,saved.data.id)
+  assert.equal((await req('admin',path+'skills/'+saved.data.id)).data.archive,undefined)
+  assert.equal((await req('author','me/skills/'+saved.data.id)).data.archive,undefined)
+  await scan()
+  assert.ok((await req('author','me/skills/'+saved.data.id)).data.archive)
+  const base={database_id:'unit',data_version:'1',author:target,records:[{uid:'a',scope:'unit',content:'练习'}]}
+  const data=await req('admin',path+'datasets',base)
+  assert.equal(data.status,200)
+  const url=path+'datasets/'+data.data.id
+  assert.equal((await req('admin',url)).data.dataset,undefined)
+  const records=[{uid:'b',scope:'unit',content:'拓展'}]
+  const part={action:'part',index:0,records,parts:1,base_digest:digest(base),database_id:'unit',data_version:'2',delta_digest:digest(records)}
+  assert.equal((await req('admin',url+'/append',part)).status,409)
+  await scan()
+  for(let i=0;i<2;i++)assert.equal((await req('admin',url+'/append',part)).status,200)
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM context_meter WHERE actor=?').get(target)?.n,3)
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM context_meter').get()?.n,3)
 })

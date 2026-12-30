@@ -827,7 +827,7 @@ test('本人编辑资源锁定版本、扫描、重试和账号代际',async t=>
  const {pool,sqlite}=database()
  const app=buildApp(pool,{...keys,workspaceWriters:['web']},()=>start)
  t.after(async()=>{await app.close();sqlite.close()})
- const id='c0e34076-a08b-4019-a216-de4153a4f1a0'
+ const id='xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxx5'.replaceAll('x','f')
  const send=(payload:any,kind='workspace_private')=>app.inject({method:'POST',url:'/v1/app/workspace',
     headers:ticket({kind,digest:digest(payload)}),payload})
  const resource={name:'计数',items:[{stem:'两个红圆和一个蓝圆共几个？',answer:'3',explanation:''}]}
@@ -846,14 +846,14 @@ test('本人编辑资源锁定版本、扫描、重试和账号代际',async t=>
  }
  scan()
  assert.deepEqual((await send(read)).json().resource,resource)
- const archive={...read,action:'archive',revision:id.slice(0,-1)+'1'}
+ const archive={...read,action:'archive',revision:id.slice(0,-1)+'6'}
  assert.equal((await send(archive)).statusCode,200)
  assert.equal((await send(archive)).json().scan,'pending')
  assert.equal((await send({...archive,action:'restore'})).statusCode,409)
  assert.equal((await send(save)).statusCode,409)
  scan()
  assert.equal((await send({kind:'bank',action:'list',offset:0})).json().items[0].archived,true)
- assert.equal((await send({...archive,base:archive.revision,revision:id.slice(0,-1)+'2',action:'restore'})).statusCode,200)
+ assert.equal((await send({...archive,base:archive.revision,revision:id.slice(0,-1)+'7',action:'restore'})).statusCode,200)
  assert.equal((await send({...save,kind:'scene'})).statusCode,400)
  assert.equal((await send({...save,kind:'scene',resource:{name:'示例',items:[{label:'圆',x:12,y:4,ms:800}]}})).statusCode,200)
  sqlite.exec("UPDATE principal_link SET active=0")

@@ -21,7 +21,7 @@ test('从已有库回执离线打包，草稿引用合并摘要，仅写增量�
   const dir=await mkdtemp(join(tmpdir(),'dataset-append-'))
   t.after(()=>rm(dir,{recursive:true,force:true}))
   const dataset=withRows(single).dataset!
-  const base={id:'d185f6f5-d9e8-493d-943b-29de15aaec25',dataset,source_digest:digest(dataset)}
+  const base={id:'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replaceAll('x','c'),dataset,source_digest:digest(dataset)}
   const rows=Array.from({length:150},(_,i)=>({...single,uid:'new-'+i,content:'比较分数'+i+'甲'.repeat(1400)}))
   const source={...brief,data:{...brief.data,data_version:'2',records:rows}}
   const input=join(dir,'source.json'),file=join(dir,'base.json')

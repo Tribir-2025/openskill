@@ -102,6 +102,35 @@ test('历史库翻页和单版读取只能使用批准范围，读取和预览�
   assert.deepEqual(calls.map(c=>c.method),['GET','GET','POST'])
 })
 
+test('原库单版摘要不可取，追加和取消在预读后停止',async()=>{
+  for(const scan of ['pending','checking','clean','infected','error']){
+    const row={...summary,scan}
+    const {api,calls}=service([row,row,row])
+    await assert.rejects(api.data(id),/原件暂不可取/)
+    for(const cancel of [false,true])
+      await assert.rejects(api.appendData(id,summary.source_digest,delta,cancel),/原件暂不可取/)
+    assert.deepEqual(calls.map(c=>[c.method,c.url]),Array(3).fill(['GET',origin+path+'/datasets/'+id]))
+  }
+})
+
+test('原库单版摘要不能掩盖缺版、拒权、畸形回包或基线不符',async()=>{
+  for(const status of [404,403]){
+    const {api}=service([Response.json({},{status})])
+    await assert.rejects(api.data(id),/历史库批准范围/)
+  }
+  for(const row of [{...summary,id:saved.id},{...summary,scan:'unknown'},{...summary,source_digest:'bad'},
+    {...summary,data_version:''},{...summary,extra:true},{...summary,dataset:null},{...summary,dataset:false},
+    {...base,data_version:'2'},{...base,source_digest:saved.source_digest}]){
+    await assert.rejects(service([row]).api.data(id),/原件与版本回执不一致/)
+  }
+  for(const row of [{...summary,database_id:'other'},{...summary,source_digest:saved.source_digest},
+    {...summary,data_version:delta.data_version}]){
+    const {api,calls}=service([row])
+    await assert.rejects(api.appendData(id,summary.source_digest,delta),/基线版本/)
+    assert.deepEqual(calls.map(c=>c.method),['GET'])
+  }
+})
+
 test('批准编号与普通代办互斥，拒绝无会话、错误编号、越权命令及无目标恢复',async t=>{
   await isolated(t)
   const {send,calls}=service([])
@@ -259,6 +288,26 @@ test('授权过期、拒绝或冲突时隐藏远端原因，不转入普通代�
       return true
     })
     assert.deepEqual(calls.map(c=>c.url),[origin+path+'/recover'])
+  }
+})
+
+test('原署名基线仅有摘要或凭据错配时，追加和取消均止于预读',async()=>{
+  const original={...dataset,author:'示例作者'}
+  const source_digest=sha(JSON.stringify(original))
+  const row={...summary,source_digest}
+  const change={...delta,author:original.author}
+  const proof=(version:string)=>sha(JSON.stringify(['archive-author-v1',grant,row.database_id,version,
+    original.author,source_digest,original.records.length]))
+  for(const cancel of [false,true]){
+    for(const [reply,reason] of [
+      [row,/原件暂不可取/],
+      [{...row,archive_proof:proof(row.data_version)},/原件与版本回执不一致/],
+      [{...row,dataset:original,archive_proof:proof(change.data_version)},/原件与版本回执不一致/]
+    ] as const){
+      const {api,calls}=service([reply])
+      await assert.rejects(api.appendData(id,source_digest,change,cancel),reason)
+      assert.deepEqual(calls.map(c=>[c.method,c.url]),[['GET',origin+path+'/datasets/'+id]])
+    }
   }
 })
 

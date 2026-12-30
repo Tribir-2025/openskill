@@ -17,6 +17,7 @@ services:
       - OPENSKILL_ICP_NUMBER
     volumes:
       - ./src:/service/src:ro
+      - ./.agents/skills/skillplus/scripts:/service/.agents/skills/skillplus/scripts:ro
       - ./catalog:/service/catalog:ro
       - ./node_modules:/service/node_modules:ro
       - ./package.json:/service/package.json:ro

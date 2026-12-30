@@ -566,7 +566,7 @@ class DataManager:
             raise ValueError("请核对客户端发行摘要")
         module=dist/'skillplus'/'scripts'
         with ZipFile(archive) as z:
-            for name in ['skillplus.ts','account.ts','share.ts','assist.ts','privacy.ts','host_v1.py']:
+            for name in ['skillplus.ts','account.ts','share.ts','assist.ts','privacy.ts','bundles.ts','host_v1.py']:
                 file=module/name
                 if file.is_symlink() or file.read_bytes()!=z.read('skillplus/scripts/'+name):
                     raise ValueError("请核对已安装的客户端")
@@ -591,7 +591,7 @@ class DataManager:
                 if example_locale is not None:args.extend(['--example-locale',example_locale])
         else:
             choices={'create':'save','new_version':'save','reuse':'reuse','submit':'submit','withdraw':'withdraw'}
-            if resource=='skill':choices.update(repository='repo-get',configure='repo-set',shared_version='shared-reuse',share='share')
+            if resource=='skill':choices.update(repository='repo-get',configure='repo-set',shared_version='shared-reuse',share='share',context='context')
             if resource=='dataset':choices.update(append='append',cancel='cancel')
             if action not in choices: raise ValueError("请明确选择创建新版本或追加记录")
             url=urlsplit(self.origin or '')
@@ -612,7 +612,7 @@ class DataManager:
             if action=='configure':
                 if not base_file or not reviewed:raise ValueError("请提供已核对的仓库设置文件和摘要")
                 args.extend(['--base-file',str(base_file),'--reviewed',reviewed])
-            if action in ('create','new_version','append','cancel','submit'):
+            if action in ('create','new_version','append','cancel','submit','context'):
                 if not reviewed:raise ValueError("请确认内容摘要")
                 args.extend(['--reviewed',reviewed])
             if action in ('append','cancel'):

@@ -1,4 +1,7 @@
+import {contend,interrupt} from '../examples/faults.ts'
+import {stores} from '../examples/load.ts'
 import {channel} from '../src/integration.ts'
+import {direct,fixtureRole,loginArgs,newRole} from './postgres-roles.ts'
 import {sample} from './standalone.ts'
 import { spawn, execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -14,6 +17,27 @@ import { commerce } from '../src/commerce/order.ts'
 import {administration} from '../src/rights/administration.ts'
 import { trials } from '../src/datasets/trial.ts'
 
+async function sharedRead(first:Pool,second:Pool){
+  const {scope}=await import('../src/context/operations.ts')
+  const {registry}=await import('../src/context/store.ts')
+  const actor=scope({id:digest('owner'),client:'web',role:'author',
+    permissions:['library:read','library:write'],expires:Date.now()+60000},{})
+  const options={scanner:async()=>({engine:'synthetic',status:'clean' as const})}
+  const source={kind:'document',id:'concurrent',version:'one'}
+  const ref=digest([actor.id,source.kind,source.id,source.version])
+  const read=(db:import('../src/db.ts').Connection)=>registry(db,actor,'source.get',{...source,section:'note'},options)
+  await transaction(first,db=>registry(db,actor,'source.put',{...source,content:{note:'Public example.'}},options))
+  await transaction(first,async db=>{
+    await read(db)
+    // A reader can share this policy. No writer may overtake it.
+    await transaction(second,peer=>peer.query('SELECT ref FROM context_policy WHERE ref=$1 FOR SHARE NOWAIT',[ref]))
+    await assert.rejects(transaction(second,peer=>peer.query(
+      'SELECT ref FROM context_policy WHERE ref=$1 FOR UPDATE NOWAIT',[ref])),{code:'55P03'})
+  })
+  await transaction(second,db=>registry(db,actor,'source.manage',{...source,action:'revoke'},options))
+  await assert.rejects(transaction(first,read),/source_unavailable/)
+}
+
 const live=process.argv[2]==='--clamd'
 const path=process.argv[3]
 if(process.argv.length>2) {
@@ -25,9 +49,9 @@ if(process.argv.length>2) {
 // 仅供隔离测试库。每个事务起独立 psql 连接，每次运行使用新 schema。
 const schema = 'openskill_' + randomBytes(10).toString('hex')
 const args = ['-X','-qAt','-v','ON_ERROR_STOP=1']
-const pool:Pool = {
-  async connect() {
-    const pg = spawn('psql',args,{stdio:['pipe','pipe','inherit']})
+function connections(role=''):Pool {
+  return {async connect() {
+    const pg = spawn('psql',[...args,...loginArgs(role)],{stdio:['pipe','pipe','inherit']})
     const lines = createInterface({input:pg.stdout})[Symbol.asyncIterator]()
     let closed=false
     pg.stdin.write('SET search_path TO '+schema+'; SET lock_timeout TO 5000;\n')
@@ -59,40 +83,61 @@ const pool:Pool = {
       },
       release() { pg.stdin.end() }
     }
-  }
+  }}
 }
+const pool=connections()
 
 const grant=readFileSync(new URL('../src/runtime-grants.sql',import.meta.url),'utf8')
 function applyGrants(role:string) {
   execFileSync('psql',[...args,'-v','os_schema='+schema,'-v','os_runtime='+role],{input:grant,stdio:'pipe'})
 }
 function createRuntime(role:string):Pool {
-  execFileSync('psql',args,{input:'CREATE ROLE '+role+' NOLOGIN;'})
+  execFileSync('psql',args,{input:newRole(role)})
   applyGrants(role)
   return asRole(role)
 }
 function asRole(role:string):Pool {
   return {connect:async()=>{
-    const db=await pool.connect()
+    const db=await connections(role).connect()
     await db.query('SET ROLE '+role)
     return db
   }}
 }
 function dropRuntime(role:string) {
+  if(direct(role))return // Dropping this test's schema removes all object grants.
   execFileSync('psql',args,{input:`REVOKE ALL ON ALL TABLES IN SCHEMA ${schema} FROM ${role};
     REVOKE USAGE ON SCHEMA ${schema} FROM ${role};
     DROP ROLE ${role};`})
 }
 
-if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接并发争用同一主体跨宿主的首次交付及最后一次额度', async () => {
+function cleanup(roles:string[]){
+  const drops=roles.filter(r=>!direct(r)).map(r=>'DROP ROLE IF EXISTS '+r+';').join('\n')
+  execFileSync('psql',args,{input:'DROP SCHEMA IF EXISTS '+schema+' CASCADE;\n'+drops,stdio:'pipe'})
+}
+
+if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接并发争用同一主体跨宿主的首次交付及最后一次额度', async t => {
+  const role=fixtureRole(schema+'_http','api')
+  const cashier=fixtureRole(schema+'_settlement','settlement')
+  t.after(()=>cleanup([role,cashier]))
   assert.equal(process.env.PGDATABASE,'openskill_test')
   const exec = (input:string) => execFileSync('psql',args,{input})
   exec('CREATE SCHEMA '+schema+'; SET search_path TO '+schema+';\n'+readFileSync(new URL('../src/schema.sql',import.meta.url),'utf8'))
   const upgrade=readFileSync(new URL('../src/upgrade-member-task.sql',import.meta.url),'utf8')
   exec('SET search_path TO '+schema+';\n'+upgrade+'\n'+upgrade)
   let at = 1700000000000
-  const role=schema+'_http'
   const runtime=createRuntime(role)
+  if(direct(role)){
+    process.env.OPENSKILL_TEST_SCHEMA=schema
+    const pair=stores()
+    try{await contend(pair.map(s=>s.pool));await interrupt();await sharedRead(pair[0].pool,pair[1].pool)}
+    finally{
+      delete process.env.OPENSKILL_TEST_SCHEMA
+      for(const s of pair){
+        if('end' in s.pool)await s.pool.end()
+        s.sqlite.close()
+      }
+    }
+  }else await contend([runtime,asRole(role)],1)
   const api=httpService(runtime,()=>at)
   const trusted=service(pool,()=>at)
   const trial=trials(runtime,()=>at)
@@ -150,7 +195,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
     return {owner,binding_id:a.bindings[0].binding_id}
   }
   const keys = await Promise.all([bind('web'),bind('mobile')])
-  const blockedWrite=(sql:string)=>assert.throws(()=>execFileSync('psql',args,{
+  const blockedWrite=(sql:string)=>assert.throws(()=>execFileSync('psql',[...args,...loginArgs(role)],{
     input:`SET search_path TO ${schema}; SET ROLE ${role}; BEGIN; ${sql}; ROLLBACK;`,stdio:'pipe'
   }),/运行角色/)
   blockedWrite("UPDATE guest_task SET state='cancelled' WHERE state='ready'")
@@ -227,8 +272,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   seed("UPDATE database_entitlement SET state='revoked' WHERE source_id='one';")
   const shop = commerce(runtime,()=>at)
   // 实收和纠错不得依赖建表账号，也不能复用普通接口账号。
-  const cashier=schema+'_settlement'
-  exec('CREATE ROLE '+cashier+' NOLOGIN;')
+  exec(newRole(cashier))
   const authorize=(name:string)=>execFileSync('psql',[...args,'-v','os_schema='+schema,'-v','os_settlement='+name],
     {input:readFileSync(new URL('../src/settlement-grants.sql',import.meta.url),'utf8'),stdio:'pipe'})
   assert.throws(()=>authorize(role),/多余权限/)
@@ -245,7 +289,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
     'UPDATE payment SET amount=1','UPDATE allocation SET settled=1','UPDATE database_entitlement SET remaining=1',
     'UPDATE offer SET plan=plan','UPDATE database_trial SET started_at=1','DELETE FROM correction',
     "INSERT INTO database_order VALUES('other','intent','scope','pending')"]){
-    assert.throws(()=>execFileSync('psql',args,{input:`SET search_path TO ${schema}; SET ROLE ${cashier}; BEGIN; ${sql}; ROLLBACK;`,
+    assert.throws(()=>execFileSync('psql',[...args,...loginArgs(cashier)],{input:`SET search_path TO ${schema}; SET ROLE ${cashier}; BEGIN; ${sql}; ROLLBACK;`,
       stdio:'pipe'}),/permission denied/)
   }
   const settlement=commerce(asRole(cashier),()=>at)
@@ -534,7 +578,7 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   await assert.rejects(verifySettlementRole(restricted,cashier))
   authorize(cashier)
   for(const sql of ['SELECT * FROM settlement_notice',"UPDATE settlement_notice SET state='done'"]){
-    assert.throws(()=>execFileSync('psql',args,{input:`SET search_path TO ${schema}; SET ROLE ${role}; BEGIN; ${sql}; ROLLBACK;`,
+    assert.throws(()=>execFileSync('psql',[...args,...loginArgs(role)],{input:`SET search_path TO ${schema}; SET ROLE ${role}; BEGIN; ${sql}; ROLLBACK;`,
       stdio:'pipe'}),/permission denied for table settlement_notice/)
   }
   seed(`INSERT INTO offer SELECT 'wx-offer',scope_id,plan,expires_at FROM offer WHERE intent='${q1.intent}';
@@ -630,7 +674,8 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   dropRuntime(role)
 })
 
-if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保存、扫描、提审与审核决定只生效一次',async()=>{
+if (process.env.PGDATABASE==='openskill_test') test('PostgreSQL 私库并发保存、扫描、提审与审核决定只生效一次',async t=>{
+  t.after(()=>cleanup([schema+'_runtime',schema+'_isolate']))
   execFileSync('psql',args,{input:'CREATE SCHEMA IF NOT EXISTS '+schema+'; SET search_path TO '+schema+';\n'+
     readFileSync(new URL('../src/schema.sql',import.meta.url),'utf8')})
   const {buildApp}=await import('../src/server.ts')

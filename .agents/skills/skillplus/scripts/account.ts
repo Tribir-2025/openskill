@@ -1,5 +1,6 @@
 import {createHash,randomBytes} from 'node:crypto'
 import {containsSecret} from './privacy.ts'
+import {bundles,mcp} from './bundles.ts'
 import {digest} from './share.ts'
 import {homedir} from 'node:os'
 import {lstat,mkdir,mkdtemp,readFile,realpath,rename,rmdir,unlink,writeFile} from 'node:fs/promises'
@@ -129,12 +130,15 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     // 整卷读回另含审核历史。其他接口保持原响应上限。
     const fullDataset=!body && originalPath.startsWith('/me/datasets/') && id(originalPath.slice('/me/datasets/'.length))
     const {data,status}=await json(send,origin+'/v1'+path,{method:body?'POST':'GET',headers:{authorization,
+      ...(archive && originalPath==='/recover'?{'openskill-archive-receipt':'archive-author-v1'}:{}),
       ...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})},fullDataset?33*1024*1024:undefined)
     if(fullDataset && status===200){
       const {dataset,...metadata}=data
       check(Buffer.byteLength(JSON.stringify(metadata))<=256*1024 &&
         Buffer.byteLength(JSON.stringify(dataset??null))<=32*1024*1024,'数据集或审核信息超出限制')
     }
+    if(archive && originalPath==='/recover' && status===409 && data.message==='请升级 SkillPlus 后重新预览原署名历史库，未执行恢复')
+      throw new AccountError('请升级 SkillPlus 并核对回执格式后重新预览原署名历史库，勿重复写入。')
     if(archive && [403,404,409].includes(status))
       throw new AccountError('请核对历史库批准范围、原件和基线版本。若授权或原件有变化，请停止写入并重新核对。')
     if(owner && body && originalPath.startsWith('/me/datasets') && status===409)
@@ -177,22 +181,38 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
     check(current.permissions.includes(scope),'请重新授权 SkillPlus，缺少 '+scope+' 权限。'+(datasets?datasetHelp:''))
     return current
   }
-  async function data(key:string){
+  async function readData(key:string,expected?:{digest:string,delta:Record<string,unknown>}){
     signedIn(true)
     check(typeof key==='string' && id(key),'请核对数据集编号')
     const row=await request('/me/datasets/'+key)
     if(archive){
-      const original=row.dataset
-      check(row.id===key && label(row.database_id) && label(row.data_version) && original &&
-        row.database_id===original.database_id && row.data_version===original.data_version &&
-        Array.isArray(original.records) && row.source_digest===digest(original) &&
-        archiveProof(archive,row,original.author,original.records.length),
-        '历史库原件与版本回执不一致，请重新核对')
+      const mismatch='历史库原件与版本回执不一致，请重新核对'
+      check(row.id===key,mismatch)
+      const hasDataset=Object.hasOwn(row,'dataset')
+      if(hasDataset){
+        const original=row.dataset
+        check(label(row.database_id) && label(row.data_version) && original &&
+          row.database_id===original.database_id && row.data_version===original.data_version &&
+          Array.isArray(original.records) && row.source_digest===digest(original) &&
+          archiveProof(archive,row,original.author,original.records.length),mismatch)
+      }else check(archiveSummary(row),mismatch)
+      if(expected){
+        const {delta}=expected
+        check(row.source_digest===expected.digest && delta.database_id===row.database_id &&
+          label(delta.data_version) && delta.data_version!==row.data_version && (!hasDataset || delta.author===row.dataset.author),
+          '请核对历史库原作者、基线版本、来源摘要和增量版本')
+      }
+      if(!hasDataset)throw new AccountError('历史库原件暂不可取，请用 data-mine 核对扫描状态，勿重复写入。')
     }
     return row
   }
   return {
-    account,allow,data,
+    account,allow,data:(key:string)=>readData(key),
+    context(){
+      check(owner===undefined && archive===undefined,'代办不支持个人上下文')
+      signedIn(true)
+      return bundles(mcp(origin+'/mcp',credentials!.access_token,send))
+    },
     async restoreData(reviewed?:string){
       check(archive && (reviewed===undefined || hash(reviewed)),'请核对历史库批准编号和预览摘要')
       const result=await request('/recover',reviewed===undefined?{}:{reviewed})
@@ -280,12 +300,7 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
         typeof input.database_id==='string' && typeof input.data_version==='string' &&
         Array.isArray(input.records) && input.records.length>0 && !containsSecret(input),
         '请核对增量文件的作者、库名、版本和内容')
-      const original=archive?await data(base):undefined
-      if(original){
-        check(original.source_digest===base_digest && input.author===original.dataset.author &&
-          input.database_id===original.database_id && label(input.data_version) && input.data_version!==original.data_version,
-          '请核对历史库原作者、基线版本、来源摘要和增量版本')
-      }
+      const original=archive?await readData(base,{digest:base_digest,delta:input}):undefined
       const chunks:unknown[][]=[]
       let bytes=0
       for(const record of input.records){
@@ -363,6 +378,8 @@ function createSession(origin:string,send:typeof fetch,credentials:Access|undefi
       signedIn()
       check(id(key),'请核对私库版本编号')
       const item=await request('/me/skills/'+key)
+      if(item.scan && item.scan!=='clean' && !item.archive)
+        throw new AccountError('文件暂不可取回，请在个人库核对扫描状态。')
       check(item.id===key && typeof item.archive==='string' && Buffer.byteLength(item.archive)<=8192 &&
         sha(item.archive)===item.manifest?.package_digest,'取回的版本摘要不符，请重试')
       return item
