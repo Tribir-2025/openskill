@@ -249,15 +249,27 @@ async function trial(read:boolean,origin:string,raw:string,send:typeof fetch){
 }
 
 export async function run(args:string[],send:typeof fetch=fetch){
-  const {positionals,values:v}=parseArgs({args,allowPositionals:true,strict:true,options:{
+  const {positionals,values:v,tokens}=parseArgs({args,allowPositionals:true,strict:true,tokens:true,options:{
     private:{type:'boolean'},public:{type:'boolean'},member:{type:'string'},'dry-run':{type:'boolean'},
     'examples-file':{type:'string'},'examples-digest':{type:'string'},'example-id':{type:'string'},'example-locale':{type:'string'},
     base:{type:'string'},'base-digest':{type:'string'},'base-file':{type:'string'},
-    datasets:{type:'boolean'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
+    datasets:{type:'boolean'},admin:{type:'boolean'},owner:{type:'string'},archive:{type:'string'},profile:{type:'string'},origin:{type:'string'},root:{type:'string'},reviewed:{type:'string'},cursor:{type:'string'},
     limit:{type:'string',default:'20'},channel:{type:'string',default:'public'},
     app:{type:'string',default:'web'},purpose:{type:'string',default:'learn'}
   }})
   const [cmd,id]=positionals
+  check(!v.admin || cmd==='login','仅登录时可以请求管理员授权')
+  if(v.archive!==undefined || cmd==='data-restore'){
+    const names=tokens.filter(t=>t.kind==='option').map(t=>t.name)
+    check(new Set(names).size===names.length,'请为历史库操作的每个参数仅指定一个值')
+    check(hash(v.archive) && v.owner===undefined && v.profile &&
+      ['data-restore','data-mine','data-reuse','data-append','data-cancel'].includes(cmd),
+      '请仅为历史库恢复、读取、追加或取消指定 --archive 批准编号和 --profile 管理员会话，不能同时指定 --owner')
+    check(positionals.length===(cmd==='data-restore'||cmd==='data-mine'?1:2) &&
+      (v.reviewed===undefined || (hash(v.reviewed) && ['data-restore','data-append','data-cancel'].includes(cmd))) &&
+      (v.cursor===undefined || cmd==='data-mine'),'请核对历史库命令、版本编号和确认摘要')
+  }
+  check(v.owner===undefined || (['mine','reuse','save','data-mine','data-reuse','data-save','data-append','data-cancel'].includes(cmd) && /^[a-f0-9]{64}$/.test(v.owner) && v.profile),'请核对作者标识和个人会话')
   if(cmd==='context'){
     check(positionals.length===2 && id && isAbsolute(id) && v.profile && hash(v.reviewed),'请指定个人会话、请求文件及核对过的 SHA-256')
     const file=await lstat(id)
@@ -338,20 +350,21 @@ export async function run(args:string[],send:typeof fetch=fetch){
     }:undefined)
   }
   if(['repo-get','repo-set','shared','shared-reuse','account','login','logout','mine','reuse','save','submit','withdraw',
-    'data-save','data-append','data-cancel','data-select','data-discard','data-submit','data-withdraw','data-reuse','data-mine'].includes(cmd)){
+    'data-restore','data-save','data-append','data-cancel','data-select','data-discard','data-submit','data-withdraw','data-reuse','data-mine'].includes(cmd)){
     const origin=originOf(v.origin)
     check(positionals.length<=2,'请核对操作参数')
     if(cmd==='login'){
       if(!process.stdin.isTTY || !process.stderr.isTTY || !process.stdout.isTTY){
         check(/^https:\/\/[a-z0-9.:[\]-]+$/.test(origin),'请核对登录服务域名')
         throw new AccountError('请打开 '+origin+'/login 查看是否已开放注册或登录。如未开放，请联系管理员，你仍可下载公开技能。已开放时，为避免验证码被记录，请在本人的个人终端进入 SkillPlus 目录，运行\n'+
-          'node scripts/skillplus.ts login --origin '+origin+(v.datasets?' --datasets':'')+
+          'node scripts/skillplus.ts login --origin '+origin+(v.datasets?' --datasets':'')+(v.admin?' --admin':'')+
           '\n在浏览器核对设备码和授权范围。完成后在本人终端按本次登录结果带 --profile 重试，或在同一可信 Agent 中选择本次个人会话再重试。请勿在对话中发送验证码、密码或令牌。')
       }
-      return login(origin,send,text=>console.error(text),v.datasets)
+      return login(origin,send,text=>console.error(text),v.datasets,v.admin)
     }
     if(cmd==='logout')return logout(origin,v.profile)
-    const account=await openSession(origin,send,v.profile,cmd.startsWith('data-'))
+    const account=await openSession(origin,send,v.profile,cmd.startsWith('data-'),v.owner,v.archive)
+    if(cmd==='data-restore')return account.restoreData(v.reviewed)
     if(cmd==='account')return account.account()
     if(cmd==='shared')return account.shared(v.cursor)
     if(cmd==='shared-reuse')return account.sharedVersion(id)

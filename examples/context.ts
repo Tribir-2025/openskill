@@ -1,17 +1,80 @@
 // Local synthetic identities only. Never mount this fixture on a public listener.
 import {readFileSync} from 'node:fs'
+import {Agent,request} from 'node:http'
+import {Readable} from 'node:stream'
 import {buildApp,type ReadHook} from '../src/server.ts'
 import {identity} from '../src/accounts/authorization.ts'
+import {scanOne} from '../src/registry/scanner.ts'
+import type {Options} from '../src/context/operations.ts'
 import {database} from '../test/database.ts'
-import {bundles,instruction,mcp,tools,type Rule,type Table} from '../.agents/skills/skillplus/scripts/bundles.ts'
+import {BundleError,bundles,instruction,mcp,tools,type Rule,type Table} from '../.agents/skills/skillplus/scripts/bundles.ts'
 import {executePlan,score} from '../src/context/evaluate.ts'
 
 const issuer='https://identity.example',audience='https://registry.example'
 export const principal=(sub:string)=>identity(issuer,sub)
-export async function sandbox(hook?:ReadHook,host?:import('../src/context/text.ts').TextHost,https?:{key:string,cert:string}){
-  const {pool,sqlite}=database()
+
+// Only the sandbox's own HTTP listener. Never change the host's fetch dispatcher.
+function loopback(endpoint:string,now:()=>number){
+  // A slot owns at most one socket and is checked out until the agent frees it.
+  const idle=new Map<Agent,number>()
+  const pending=new Set<Promise<void>>()
+  let closed=false
+  function take(){
+    for(const [agent,expires] of idle){
+      idle.delete(agent)
+      if(now()<expires)return agent
+      agent.destroy()
+    }
+    return new Agent({keepAlive:true,maxSockets:1})
+  }
+  const send:typeof fetch=async(input,init)=>{
+    if(closed || String(input)!==endpoint || init?.method!=='POST' || typeof init.body!=='string')
+      throw new BundleError('transport_error')
+    const body=init.body
+    const headers=Object.fromEntries(new Headers(init.headers))
+    const signal=init.signal??undefined
+    signal?.throwIfAborted()
+    // Start at dispatch, never at a possibly delayed headers/body callback.
+    const started=now()
+    const agent=take()
+    const req=request(endpoint,{agent,method:'POST',headers,signal})
+    const done=Promise.withResolvers<void>()
+    pending.add(done.promise)
+    req.once('close',()=>{pending.delete(done.promise);done.resolve()})
+    return new Promise<Response>((resolve,reject)=>{
+      req.once('error',err=>reject(signal?.aborted?signal.reason:err))
+      req.once('response',res=>{
+        if(res.statusCode!==200){
+          res.destroy()
+          reject(new BundleError('transport_error'))
+          return
+        }
+        const hint=/^timeout=(\d+)(?:,|$)/i.exec(res.headers['keep-alive']??'')
+        const expires=started+(hint?Math.min(5000,Number(hint[1])*1000):0)
+        agent.once('free',socket=>{
+          if(closed || socket.destroyed || now()>=expires || idle.size>=agent.maxFreeSockets)agent.destroy()
+          else idle.set(agent,expires)
+        })
+        resolve(new Response(Readable.toWeb(res,{strategy:{highWaterMark:1}}) as ReadableStream<Uint8Array>))
+      })
+      req.end(body)
+    })
+  }
+  return {send,async close(){
+    closed=true
+    await Promise.all(pending)
+    for(const agent of idle.keys())agent.destroy()
+    idle.clear()
+  }}
+}
+
+export async function sandbox(hook?:ReadHook,host?:import('../src/context/text.ts').TextHost,https?:{key:string,cert:string},
+  options:Options={},store=database(),now=()=>performance.now()){
+  const {pool,sqlite}=store
   const scopes=new Map([
     ['author','library:read library:write dataset:read dataset:write'],
+    ['colleague','library:read library:write dataset:read dataset:write'],
+    ['partner','library:read library:write dataset:read dataset:write'],
     ['other','library:read library:write dataset:read dataset:write'],
     ['reader','library:read dataset:read'],['searcher','library:read'],['limited','library:read']
   ])
@@ -23,10 +86,23 @@ export async function sandbox(hook?:ReadHook,host?:import('../src/context/text.t
         iat:now,exp:now+60,client_id:'agent',scope:scopes.get(subject)}
     }
   }
-  const app=buildApp(pool,{issuers:{}},Date.now,https,accounts,undefined,hook,host)
+  const tenants=Object.fromEntries([...scopes.keys()].map(s=>[principal(s),['other','partner'].includes(s)?'b':'a']))
+  const settings={tenants,scanner:async()=>({status:'clean' as const,engine:'synthetic'}),...options,
+    limits:{inputRate:1,outputRate:1,...options.limits}}
+  const scan=async()=>settings.scanner?scanOne(pool,settings.scanner):false
+  const app=buildApp(pool,{issuers:{}},Date.now,https,accounts,undefined,hook,host,settings)
   const endpoint=await app.listen({host:'127.0.0.1',port:0})+'/mcp'
-  const call=mcp(endpoint,'author')
-  return {endpoint,call,app,scopes,pool,sqlite,api:bundles(call),async close(){await app.close();sqlite.close()}}
+  const local=https?undefined:loopback(endpoint,now)
+  const send=local?.send??fetch
+  const call=mcp(endpoint,'author',send)
+  let closing:Promise<void>|undefined
+  async function close(){
+    await local?.close()
+    await app.close()
+    if(sqlite.isOpen)sqlite.close()
+  }
+  return {endpoint,call,app,scopes,pool,sqlite,scan,settings,api:bundles(call),send,
+    close:()=>closing??=close()}
 }
 
 export const example={
@@ -50,7 +126,7 @@ export async function seed(env:Awaited<ReturnType<typeof sandbox>>,config:{
   await put('document',document.id,document.version,sections)
   await put('snapshot',snapshot.id,snapshot.version,table)
   await put('document','ignored',document.version,{unselected:{...rule,text:'SYNTHETIC_UNUSED_DOCUMENT'}})
-  await mcp(env.endpoint,'other')('source.put',{kind:'snapshot',...snapshot,
+  await mcp(env.endpoint,'other',env.send)('source.put',{kind:'snapshot',...snapshot,
     content:{keys:table.keys,rows:table.rows.map(r=>({...r,marker:'SYNTHETIC_OTHER_OWNER'}))}})
   const target={owner,skill,goal,document,snapshot}
   const first=await env.api.publish({...target,version:versions[0],prompt:instruction(goal,rule,table,baseline)})

@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {sandbox,seed,example,principal} from '../examples/context.ts'
 import {executePlan,score} from '../src/context/evaluate.ts'
-import {bundles,hash,mcp,tools,verify,operations} from '../.agents/skills/skillplus/scripts/bundles.ts'
+import {bundles,hash,instruction,mcp,textTools,tools,verify,operations,type Call} from '../.agents/skills/skillplus/scripts/bundles.ts'
 import {session} from '../.agents/skills/skillplus/scripts/account.ts'
 
 const input={course:'art',seats:9}
@@ -118,6 +118,8 @@ test('逐项授权与撤销，下载、执行、评测、报告与源读取互�
   const api=bundles(read)
   for(const p of plan.pins)await grant('reader',rights,p)
   for(const kind of ['document','snapshot'] as const)await source('reader',kind,['read'])
+  await assert.rejects(api.download(pin),/access_denied/)
+  await source('reader','snapshot',['read','bulk'])
   const {runId}=await api.execute(pin,input,tools)
   await read('bundle.report',{runId})
   await read('bundle.plan',plan)
@@ -265,4 +267,250 @@ test('整次租约在查询前到期时，不进入快照工具也不交付结�
   assert.equal(expired.output,undefined)
   assert.equal(queries,0)
   assert.ok(expired.trace.every((event:any)=>event.tool!=='snapshot.query'))
+})
+
+test('决策线程启动时已到截止点，不发起首次读取',async t=>{
+  const {Worker}=await import('node:worker_threads')
+  const {once}=await import('node:events')
+  const prompt=instruction(example.goal,example,example.table)
+  const worker=new Worker(new URL('../src/context/decision.ts',import.meta.url),{
+    workerData:{prompt,input,stopAt:0},env:{},execArgv:[]
+  })
+  t.after(async()=>{await worker.terminate()})
+  assert.deepEqual(await once(worker,'message'),[{error:'timeout'}])
+})
+
+for(const outcome of ['done','timeout','cancelled']){
+  test('交付复核与唯一结算 '+outcome,async t=>{
+    const {database}=await import('./database.ts')
+    const {contextHandler}=await import('../src/context/service.ts')
+    const {transaction}=await import('../src/db.ts')
+    const {settle}=await import('../src/context/operations.ts')
+    const {pool,sqlite}=database()
+    t.after(()=>sqlite.close())
+    let now=119000,completed=false,completions=0
+    t.mock.method(Date,'now',()=>now)
+    const operation='trial',issuer='https://identity.example',audience='https://registry.example'
+    const accounts={
+      config:{issuer,audience,clientId:'api',agentClients:['agent'],reviewClient:'staff',mfa:'2'},
+      async resolve(){
+        // Interleave at the first authorization refresh after the host returned a valid answer.
+        if(completed){
+          completed=false
+          now=outcome==='done'?120000:149000
+          if(outcome==='cancelled')await call('bundle.cancel',{operation})
+          const pending=await call('bundle.metrics',{})
+          assert.equal(pending.active,1)
+          assert.equal(pending.units,6)
+        }
+        return {active:true,token_type:'Bearer',iss:issuer,aud:audience,sub:'author',iat:119,exp:239,
+          client_id:'agent',scope:'library:read library:write dataset:read dataset:write'}
+      }
+    }
+    const host={id:'fixture',model:{modelSha256:hash('fixture'),contextSize:1024,maxTokens:32,seed:1,threads:1},
+      async plan(){return {action:'match' as const,usage:{input:100,output:2}}},
+      async complete(){
+        completed=true
+        completions++
+        return {text:'ok',usage:{input:200,output:3}}
+      }}
+    const handle=contextHandler(pool,accounts,Date.now,undefined,host,{
+      limits:{inputRate:1,outputRate:1,budget:6},scanner:async()=>({status:'clean',engine:'synthetic'})
+    })
+    const call:Call=(name,body)=>handle({params:{name},query:{requestId:name},body,
+      transport:{params:{},query:{},body:{},headers:{authorization:'Bearer author'}}})
+    const {document,snapshot,table,goal,skill}=example
+    await call('source.put',{kind:'document',id:document.id,version:document.version,content:{limit:'Read rows.'}})
+    await call('source.put',{kind:'snapshot',...snapshot,content:table})
+    const api=bundles(call)
+    const {pin}=await api.publish({owner:principal('author'),skill,version:'one',goal,document,snapshot,prompt:'Read rows.'})
+    const result=await api.execute(pin,input,textTools,{operation})
+    const ok=outcome==='done'
+    assert.equal(result.error,ok?undefined:outcome)
+    if(ok)assert.equal(result.output.text,'ok')
+    else assert.equal(result.output,undefined)
+    assert.equal(result.finished,ok?120000:result.deadline)
+    assert.equal(result.reserved,6)
+    assert.equal(result.charged,ok?4:6)
+    assert.deepEqual(result.usage,ok?{input:300,output:5,units:4}:null)
+    await assert.rejects(call('bundle.cancel',{operation}),/operation_unavailable/)
+    assert.equal((await api.execute(pin,input,textTools,{operation})).runId,result.runId)
+    assert.equal(completions,1)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM context_lease').get()!.n,1)
+    assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM context_event WHERE kind='result'").get()!.n,1)
+    const meter=sqlite.prepare('SELECT id,state FROM context_meter WHERE run_id=?').get(result.runId)!
+    assert.equal(meter.state,ok?'done':'failed')
+    await assert.rejects(transaction(pool,db=>settle(db,String(meter.id),now,'done',0)),/settled/)
+    assert.deepEqual(await call('bundle.metrics',{}),{active:0,operations:1,bytes:0,units:ok?4:6,window:120000})
+    now=180000
+    assert.equal((await call('bundle.metrics',{})).units,0)
+  })
+}
+
+async function localConnections(t:import('node:test').TestContext){
+  let tick=0
+  const env=await sandbox(undefined,undefined,undefined,undefined,undefined,()=>tick)
+  const sockets:import('node:net').Socket[]=[]
+  env.app.server.on('request',req=>sockets.push(req.socket))
+  t.after(()=>env.close())
+  const read=()=>env.call('bundle.metrics',{})
+  function start(){
+    const arrived=Promise.withResolvers<void>()
+    env.app.server.once('request',()=>arrived.resolve())
+    const result=read()
+    return {result,entered:Promise.race([arrived.promise,result])}
+  }
+  return {env,sockets,read,start,at(ms:number){tick=ms}}
+}
+
+test('回环连接短闲复用，到通告边界或更晚时首次派发换新',async t=>{
+  const lifetime=5000
+  function observe(env:Awaited<ReturnType<typeof sandbox>>){
+    t.after(()=>env.close())
+    assert.equal(env.app.server.keepAliveTimeout,lifetime)
+    const sockets:import('node:net').Socket[]=[]
+    const arrived:number[]=[],finished:number[]=[]
+    env.app.server.on('request',(req,res)=>{
+      const index=sockets.length
+      arrived.push(performance.now())
+      sockets.push(req.socket)
+      res.once('finish',()=>{finished[index]=performance.now()})
+    })
+    return {sockets,arrived,finished,read:()=>env.call('bundle.metrics',{})}
+  }
+
+  // 默认时钟。首读完成后等到实际通告边界，换新后连续读，派发间不做校验。
+  const live=observe(await sandbox())
+  const first=await live.read()
+  const deadline=live.finished[0]+lifetime
+  while(performance.now()<deadline){
+    await new Promise(resolve=>setTimeout(resolve,Math.ceil(deadline-performance.now())))
+  }
+  assert.ok(performance.now()>=deadline)
+  const second=await live.read()
+  const third=await live.read()
+  assert.equal(first.active,0)
+  assert.equal(second.active,0)
+  assert.equal(third.active,0)
+  assert.equal(live.sockets.length,3)
+  assert.ok(live.sockets[0]!==live.sockets[1])
+  assert.ok(live.sockets[1]===live.sockets[2])
+  const idle=live.arrived[2]-live.finished[1]
+  assert.ok(idle>=0 && idle<lifetime)
+
+  // 精确推进选池时钟。若实际窗口耗尽，让旧连接到期，短闲断言仍须通过。
+  let tick=0,started=Infinity
+  const controlled=observe(await sandbox(undefined,undefined,undefined,undefined,undefined,()=>{
+    if(tick<lifetime && performance.now()-started>=lifetime)return lifetime
+    return tick
+  }))
+  const results=[]
+  started=performance.now()
+  for(const ms of [0,100,5100,11000]){
+    tick=ms
+    results.push(await controlled.read())
+  }
+  const {sockets}=controlled
+  assert.ok(controlled.arrived[1]-started<lifetime)
+  assert.equal(sockets.length,4)
+  assert.ok(!sockets.slice(0,2).includes(sockets[2]))
+  assert.ok(!sockets.slice(0,3).includes(sockets[3]))
+  assert.ok(sockets[0]===sockets[1])
+  for(const result of results)assert.equal(result.active,0)
+})
+
+test('回环连接逐条计时，迟到的读完和另一条请求都不能刷新旧连接',async t=>{
+  const {env,read,start,sockets,at}=await localConnections(t)
+  const hold=await env.pool.connect()
+  const first=start()
+  let second
+  try{
+    await first.entered
+    at(4000)
+    second=start()
+    await second.entered
+  }finally{hold.release()}
+  await Promise.all([first.result,second.result])
+  at(5000)
+  await read()
+  assert.equal(sockets.length,3)
+  assert.ok(sockets[0]!==sockets[1] && sockets[2]===sockets[1])
+})
+
+test('回环连接并发清理等待在途完成且不影响另一实例',async t=>{
+  const mainEnv=await sandbox()
+  t.after(()=>mainEnv.close())
+  const peerEnv=await sandbox()
+  t.after(()=>peerEnv.close())
+
+  async function heldRead(env:typeof mainEnv){
+    const sockets:import('node:net').Socket[]=[]
+    const entered=Promise.withResolvers<import('node:http').ServerResponse>()
+    env.app.server.on('request',(req,res)=>{
+      sockets.push(req.socket)
+      entered.resolve(res)
+    })
+    const read=()=>env.call('bundle.metrics',{})
+    const hold=await env.pool.connect()
+    try{
+      const result=read()
+      const response=await Promise.race([entered.promise,result.then(()=>null)])
+      assert.ok(response,'请求必须先入站')
+      return {sockets,read,result,response,release:hold.release}
+    }catch(error){
+      hold.release()
+      throw error
+    }
+  }
+
+  const peer=await heldRead(peerEnv)
+  try{
+    const main=await heldRead(mainEnv)
+    let drained
+    try{
+      for(const request of [main,peer]){
+        assert.equal(request.response.writableEnded,false)
+        assert.equal(request.sockets[0].destroyed,false)
+      }
+      const closing=mainEnv.close()
+      assert.strictEqual(mainEnv.close(),closing)
+      drained=closing.then(()=>assert.equal(main.response.writableFinished,true))
+    }finally{main.release()}
+    const completed=await Promise.race([
+      Promise.all([main.result,drained]),
+      peer.result.then(()=>null)
+    ])
+    assert.ok(completed,'另一实例的请求应跨越主实例关停')
+    assert.equal(completed[0].active,0)
+    assert.equal(mainEnv.app.server.listening,false)
+    assert.equal(mainEnv.sqlite.isOpen,false)
+    await assert.rejects(main.read(),{message:'transport_error'})
+    assert.equal(main.sockets.length,1)
+    assert.equal(peerEnv.app.server.listening,true)
+    assert.equal(peer.response.writableEnded,false)
+    assert.ok(peer.response.socket===peer.sockets[0])
+    assert.equal(peer.sockets[0].destroyed,false)
+  }finally{peer.release()}
+  assert.equal((await peer.result).active,0)
+  assert.equal(peer.response.writableFinished,true)
+  assert.equal(peer.sockets.length,1)
+  assert.equal((await peer.read()).active,0)
+  assert.equal(peer.sockets.length,2)
+})
+
+test('回环连接取消或断开后不重发',async t=>{
+  const {env,sockets}=await localConnections(t)
+  const cancel=new AbortController()
+  const send=env.send??fetch
+  const call=mcp(env.endpoint,'author',(url,init)=>send(url,{...init,
+    signal:AbortSignal.any([init!.signal!,cancel.signal])}))
+  env.app.server.once('request',()=>cancel.abort())
+  await assert.rejects(call('bundle.metrics',{}),{name:'AbortError'})
+  assert.equal(sockets.length,1)
+  await assert.rejects(call('bundle.metrics',{}),{name:'AbortError'})
+  assert.equal(sockets.length,1)
+  env.app.server.once('request',req=>req.socket.destroy())
+  const write=env.call('source.put',{kind:'snapshot',id:'single',version:'one',content:example.table})
+  await assert.rejects(write,(e:any)=>['ECONNRESET','UND_ERR_SOCKET'].includes(e.cause?.code??e.code))
+  assert.equal(sockets.length,2)
 })

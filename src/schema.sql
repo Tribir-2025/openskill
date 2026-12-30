@@ -182,6 +182,25 @@ CREATE TABLE IF NOT EXISTS verified_publisher (
   publisher TEXT PRIMARY KEY, principal_id TEXT NOT NULL, platform INTEGER NOT NULL CHECK(platform IN (0,1)),
   active INTEGER NOT NULL CHECK(active IN (0,1)), lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
 );
+-- 代办和审核分别登记。代办权限由部署方授予，应用只可追加操作记录。
+CREATE TABLE IF NOT EXISTS authoring_admin (
+  principal_id TEXT PRIMARY KEY, active INTEGER NOT NULL CHECK(active IN (0,1)),
+  lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
+);
+-- 一个原库只能承接到一个已核实的应用主体。接口只能核对和锁定本机审批。
+CREATE TABLE IF NOT EXISTS dataset_archive_grant (
+  grant_id TEXT PRIMARY KEY, database_id TEXT NOT NULL UNIQUE,
+  historical_owner TEXT NOT NULL, owner_id TEXT NOT NULL, approval TEXT NOT NULL,
+  active INTEGER NOT NULL CHECK(active IN (0,1)), lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
+);
+CREATE INDEX IF NOT EXISTS archive_source_owner ON dataset_archive_grant(historical_owner);
+CREATE TABLE IF NOT EXISTS delegated_action (
+  id TEXT PRIMARY KEY, operator_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+  client TEXT NOT NULL, action TEXT NOT NULL, private_id TEXT, acted_at BIGINT NOT NULL,
+  archive_grant TEXT REFERENCES dataset_archive_grant(grant_id),
+  CHECK(operator_id<>owner_id)
+);
+CREATE INDEX IF NOT EXISTS delegated_action_review ON delegated_action(private_id,operator_id,action);
 CREATE TABLE IF NOT EXISTS review_admin (
   principal_id TEXT PRIMARY KEY, active INTEGER NOT NULL CHECK(active IN (0,1)),
   lock_hint INTEGER NOT NULL DEFAULT 0 CHECK(lock_hint=0)
@@ -276,6 +295,24 @@ CREATE TABLE IF NOT EXISTS context_policy (
   state TEXT NOT NULL CHECK(state IN ('bound','unbound','deleted','revoked')),
   permissions TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS context_inspection (
+  ref TEXT PRIMARY KEY REFERENCES context_object(ref), state TEXT NOT NULL, proof TEXT NOT NULL,
+  concepts TEXT NOT NULL, search_index TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_projection (
+  scope TEXT PRIMARY KEY, permitted TEXT NOT NULL REFERENCES context_object(ref)
+);
+CREATE TABLE IF NOT EXISTS context_guard (
+  tenant TEXT PRIMARY KEY, reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_meter (
+  id TEXT PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  run_id TEXT NOT NULL UNIQUE, category TEXT NOT NULL, started BIGINT NOT NULL, deadline BIGINT NOT NULL,
+  finished BIGINT NOT NULL, units BIGINT NOT NULL, reserved BIGINT NOT NULL, bytes BIGINT NOT NULL, state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS context_usage_window ON context_meter(tenant,finished,units,bytes);
+CREATE INDEX IF NOT EXISTS context_tenant_state ON context_meter(tenant,state,units,bytes);
+CREATE INDEX IF NOT EXISTS context_usage_active ON context_meter(state,deadline,tenant,units,bytes);
 CREATE TABLE IF NOT EXISTS context_plan (
   id TEXT PRIMARY KEY, actor TEXT NOT NULL, spec TEXT NOT NULL
 );

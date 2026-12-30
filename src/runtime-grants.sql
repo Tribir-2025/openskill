@@ -27,6 +27,10 @@ CREATE TEMP TABLE os_write_access (
 INSERT INTO pg_temp.os_write_access VALUES
   ('context_object','*',NULL),
   ('context_policy','*','state,permissions'),
+  ('context_inspection','*','state,proof,search_index'),
+  ('context_projection','*','permitted'),
+  ('context_guard','*','reason'),
+  ('context_meter','*','finished,units,state'),
   ('context_plan','*',NULL),
   ('context_lease','*',NULL),
   ('context_event','*',NULL),
@@ -49,6 +53,9 @@ INSERT INTO pg_temp.os_write_access VALUES
   ('guest_execution','task_id,manifest_digest,accepted_at,deadline','lock_hint'),
   ('verified_publisher',NULL,'lock_hint'),
   ('review_admin',NULL,'lock_hint'),
+  ('authoring_admin',NULL,'lock_hint'),
+  ('dataset_archive_grant',NULL,'lock_hint'),
+  ('delegated_action','*',NULL),
   ('private_skill','id,owner_id,skill_id,version,manifest,manifest_digest,archive,client,scan,next_scan',
     'scan,lease,next_scan,engine,scanned_at,scan_digest'),
   ('private_dataset','id,owner_id,database_id,data_version,source_digest,archive,scan,next_scan',
@@ -104,6 +111,7 @@ SELECT NOT EXISTS (
   DO $$ BEGIN RAISE EXCEPTION '授权前请核对并移除运行角色的多余权限，或改用全新专用角色'; END $$;
 \endif
 
+ALTER TABLE delegated_action ADD COLUMN IF NOT EXISTS archive_grant TEXT REFERENCES dataset_archive_grant(grant_id);
 -- PostgreSQL 行锁要求至少能更新一列。沿用审核登记表的做法，专用列只能保持为零。
 ALTER TABLE principal_link ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL DEFAULT 0 CHECK(lock_hint=0);
 ALTER TABLE dataset_grant ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL DEFAULT 0 CHECK(lock_hint=0);
@@ -119,10 +127,10 @@ ALTER TABLE offer ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL DEFAULT 0 
 ALTER TABLE guest_execution ADD COLUMN IF NOT EXISTS lock_hint integer NOT NULL DEFAULT 0 CHECK(lock_hint=0);
 
 GRANT USAGE ON SCHEMA :"os_schema" TO :"os_runtime";
-GRANT SELECT ON context_object,context_policy,context_plan,context_lease,context_event,
+GRANT SELECT ON context_inspection,context_projection,context_guard,context_meter,context_object,context_policy,context_plan,context_lease,context_event,
   principal_link,dataset_grant,dataset_scope,frozen_grant,binding,operation_receipt,
   repository_profile,repository_member,repository_reader,repository_gate,repository_window,
-  skill_publisher,skill_version,publication,verified_publisher,review_admin,private_skill,publication_review,
+  skill_publisher,skill_version,publication,verified_publisher,review_admin,authoring_admin,dataset_archive_grant,delegated_action,private_skill,publication_review,
   dataset_publisher,hosted_dataset,dataset_record,private_dataset,dataset_review,
   dataset_head,dataset_append_part,dataset_append_receipt,
   database_trial,database_query,pricing,database_entitlement,delivery,resource_cursor,offer,database_order,

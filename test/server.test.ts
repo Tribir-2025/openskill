@@ -83,6 +83,9 @@ test('应用登录只恢复本人技能管理身份，不创建或改写个人�
   assert.deepEqual(profile,{id:digest(['openskill:app:v1','web','u']),session:payload.session,
     linked:false,permissions:['catalog:read','package:read'],expires_at:start+60000})
   assert.deepEqual((await request()).json(),profile)
+  const automatic=await request(ticket({...payload,association:'application-v1'}))
+  assert.deepEqual(automatic.json(),{...profile,association:'application-v1'})
+  assert.equal((await request(ticket({...payload,association:'another'}))).statusCode,403)
   assert.notEqual((await request(ticket({...payload,sub:'other'}))).json().id,profile.id)
   assert.equal((await request(headers,{role:'author'})).statusCode,400)
   for(const bad of [ticket({kind:'grants'}),ticket({...payload,role:'guest'}),ticket({...payload,session:''}),
@@ -94,6 +97,15 @@ test('应用登录只恢复本人技能管理身份，不创建或改写个人�
   const task={channel:'public',app:'web',purpose:'learn',skill_id:'math',version:'1',
     package_digest:digest('test'),operation:'submit',capability:'outline',input_ref:'ref'}
   const query={channel:'public',purpose:'learn',task_id:'task'}
+  const application={...query,access:'application-v1'}
+  const listGrants=(body:object)=>app.inject({method:'POST',url:'/v1/grants/list',payload:body,
+    headers:ticket({kind:'grants',digest:digest(application)})})
+  assert.deepEqual((await listGrants(application)).json(),{items:[],next_cursor:null})
+  assert.equal((await listGrants(query)).statusCode,403)
+  const described={...query,access:'application-v2'}
+  assert.equal((await listGrants(described)).statusCode,403)
+  assert.deepEqual((await app.inject({method:'POST',url:'/v1/grants/list',payload:described,
+    headers:ticket({kind:'grants',digest:digest(described)})})).json(),{items:[],next_cursor:null})
   for(const [url,body] of [['/v1/grants/list',query],['/v1/tasks',task]] as const){
     const refused=await app.inject({method:'POST',url,headers,payload:body})
     assert.equal(refused.statusCode,403)
@@ -115,6 +127,8 @@ test('应用登录只恢复本人技能管理身份，不创建或改写个人�
   sqlite.exec('UPDATE principal_link SET active=0')
   assert.equal((await request()).json().linked,false)
   assert.equal(sqlite.prepare('SELECT active FROM principal_link').get()?.active,0)
+  assert.deepEqual((await request(ticket({...payload,association:'application-v1'}))).json(),profile)
+  assert.equal((await listGrants(application)).statusCode,401)
   now+=60000
   assert.equal((await request()).statusCode,401)
 })
@@ -813,7 +827,7 @@ test('本人编辑资源锁定版本、扫描、重试和账号代际',async t=>
  const {pool,sqlite}=database()
  const app=buildApp(pool,{...keys,workspaceWriters:['web']},()=>start)
  t.after(async()=>{await app.close();sqlite.close()})
- const id='c0e34076-a08b-4019-a216-de4153a4f1a0'
+ const id='xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxx5'.replaceAll('x','f')
  const send=(payload:any,kind='workspace_private')=>app.inject({method:'POST',url:'/v1/app/workspace',
     headers:ticket({kind,digest:digest(payload)}),payload})
  const resource={name:'计数',items:[{stem:'两个红圆和一个蓝圆共几个？',answer:'3',explanation:''}]}
@@ -832,14 +846,14 @@ test('本人编辑资源锁定版本、扫描、重试和账号代际',async t=>
  }
  scan()
  assert.deepEqual((await send(read)).json().resource,resource)
- const archive={...read,action:'archive',revision:id.slice(0,-1)+'1'}
+ const archive={...read,action:'archive',revision:id.slice(0,-1)+'6'}
  assert.equal((await send(archive)).statusCode,200)
  assert.equal((await send(archive)).json().scan,'pending')
  assert.equal((await send({...archive,action:'restore'})).statusCode,409)
  assert.equal((await send(save)).statusCode,409)
  scan()
  assert.equal((await send({kind:'bank',action:'list',offset:0})).json().items[0].archived,true)
- assert.equal((await send({...archive,base:archive.revision,revision:id.slice(0,-1)+'2',action:'restore'})).statusCode,200)
+ assert.equal((await send({...archive,base:archive.revision,revision:id.slice(0,-1)+'7',action:'restore'})).statusCode,200)
  assert.equal((await send({...save,kind:'scene'})).statusCode,400)
  assert.equal((await send({...save,kind:'scene',resource:{name:'示例',items:[{label:'圆',x:12,y:4,ms:800}]}})).statusCode,200)
  sqlite.exec("UPDATE principal_link SET active=0")

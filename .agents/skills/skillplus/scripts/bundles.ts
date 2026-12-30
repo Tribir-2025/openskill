@@ -139,14 +139,24 @@ const controls=['member','rights','confirmHistory']
 const contracts:Record<string,[string[],string[]]>={
   'skill.lookup':[['owner','skill','version'],[]],
   'bundle.attach':[['owner','skill','version','goal','original','document','snapshot'],[]],
-  'source.put':[[...source,'content'],['owner']],
+  'source.put':[[...source,'content'],['owner','concepts']],
+  'source.status':[source,[]],
+  'source.patch':[[...source,'base','changes'],['concepts']],
+  'source.project':[[...source,'base','member','fields','rows'],[]],
+  'source.search':[[...source,'query'],['owner','mode','limit','operation','expand']],
+  'source.rebuild':[source,[]],
+  'source.rescan':[source,[]],
+  'bundle.status':[['pin'],[]],
+  'bundle.rescan':[['pin'],[]],
+  'bundle.cancel':[['operation'],[]],
+  'bundle.metrics':[[],[]],
   'source.get':[source,['owner','section']],
   'source.manage':[[...source,'action'],['owner','section',...controls]],
   'bundle.upload':[['bundle'],[]],
   'bundle.search':[['goal'],['owner','skill','version']],
   'bundle.manage':[['pin','action'],controls],
   'bundle.fetch':[['pin'],[]],
-  'bundle.run':[['pin','input','allow'],['planId','slot','timeoutMs']],
+  'bundle.run':[['pin','input','allow'],['planId','slot','timeoutMs','operation']],
   'bundle.plan':[['pins','cases','attempts','allow'],['timeoutMs']],
   'bundle.report':[[],['runId','planId']]
 }
@@ -154,9 +164,9 @@ export const operations=Object.keys(contracts)
 export function schema(name:string){
   const [required,optional]=contracts[name]
   const properties=Object.fromEntries([...required,...optional].map(field=>[field,{
-    type:['pin','bundle','input','content','original','document','snapshot'].includes(field)?'object':
-      ['allow','rights','pins','cases'].includes(field)?'array':
-      ['slot','attempts','timeoutMs'].includes(field)?'integer':field==='confirmHistory'?'boolean':'string'
+    type:['pin','bundle','input','content','original','document','snapshot','changes'].includes(field)?'object':
+      ['allow','rights','pins','cases','concepts','fields','rows'].includes(field)?'array':
+      ['slot','attempts','timeoutMs','limit'].includes(field)?'integer':['expand','confirmHistory'].includes(field)?'boolean':'string'
   }]))
   return {type:'object',required,properties,additionalProperties:false}
 }

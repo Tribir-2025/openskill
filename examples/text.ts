@@ -30,6 +30,7 @@ export async function experiment(){
       const saved=await env.app.inject({method:'POST',url:'/v1/me/skills',headers:{authorization:'Bearer author'},
         payload:{manifest,archive}})
       if(saved.statusCode!==200)throw Error('upload failed')
+      await env.scan()
       const receipt=await env.api.command('attach',{...request,version})
       originals.push({saved:saved.json(),receipt})
       const cold=bundles(mcp(env.endpoint,'author'))

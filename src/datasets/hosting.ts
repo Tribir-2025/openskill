@@ -21,7 +21,12 @@ export type ShortAnswerOriginal=ShortAnswer & Evidence & {
   answer:string, scoring_rubric:string, explanation:string,
   answer_explanation:{status:'ready',version:1,original_answer:string,original_explanation:string,markdown:string}
 }
+type Provenance={
+  version:1,kind:'unknown'|'practice'|'past_exam',exam_year:number|null,priority:number,
+  difficulty_basis:string,evidence_digest:string
+}
 type ChoiceOriginal=Choice & Evidence & {
+  provenance?:Provenance
   stem_image?:StemImage & {original_sha256:string,registered_svg_sha256:string}
   source_note?:{status:'source_only',page:number,answer_page:number,number:number,explanation:string}
   correct_ids:string[], printed_answer_digest?:string, explanation?:string, answer_explanation?:ShortAnswerOriginal['answer_explanation']
@@ -94,6 +99,29 @@ function normal(value:string) {
   return value.normalize('NFKC').replace(/[\s\u001c-\u001f\u0085\u200b-\u200d\ufeff]/gu,'')
 }
 
+// 普通分数不视作文件路径。隐私字段同样不能夹带解题提示。
+function safeBasis(text:string){
+  const prose=text.normalize('NFKC').replace(/\b\d+\/\d+\b(?!\.\w)/gu,'分数')
+  return !/[\\/]|file:/iu.test(prose) &&
+    !/(?:选[择项]?[a-z](?:项|正确|为正确|[。,.，]|$)|[a-z]项?[是为]?正确(?:答案|选项)|(?:answer|correctoption)is[a-z])/iu.test(normal(text))
+}
+
+// 私库可保存来源待核的记录。依据随原件摘要冻结，仅供复核，不能代替独立审核。
+export function validateProvenance(value:unknown):asserts value is Provenance {
+  const error='请核对来源类别、考试年份、重点、难度依据和证据摘要'
+  requireThat(exact(value,['version','kind','exam_year','priority','difficulty_basis','evidence_digest']),error,400)
+  const {version,kind,exam_year,priority,difficulty_basis,evidence_digest}=value as Record<string,unknown>
+  requireThat(version===1 && (kind==='past_exam'
+    ? typeof exam_year==='number' && Number.isInteger(exam_year) && exam_year>=1900 && exam_year<=new Date().getUTCFullYear()
+    : (kind==='unknown'||kind==='practice') && exam_year===null) &&
+    typeof priority==='number' && Number.isInteger(priority) && priority>=1 && priority<=5 &&
+    typeof evidence_digest==='string' && /^[a-f0-9]{64}$/.test(evidence_digest) &&
+    typeof difficulty_basis==='string' && difficulty_basis.length<=256 && difficulty_basis.trim()===difficulty_basis &&
+    readable(difficulty_basis) &&
+    !/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/u.test(difficulty_basis) &&
+    safeBasis(difficulty_basis),error,400)
+}
+
 function hasBody(v:unknown):v is string {
   return typeof v==='string' && v.isWellFormed() && !v.includes('\0') && !!normal(v) &&
     !/(?:待补充|暂无详细解析|占位(?!物补|子|数|符(?:顶替|表示|指代))|已截断|\[truncated\])/iu.test(normal(v))
@@ -109,7 +137,9 @@ function publicQuestion(question:Question,review:QuestionReview,author:string,st
   requireThat(exact(review,['reviewer','review_digest','rights_digest','answer_verified']) &&
     label(review.reviewer) && normal(review.reviewer)!==normal(author) && review.answer_verified===true &&
     [review.review_digest,review.rights_digest].every(h=>typeof h==='string' && /^[a-f0-9]{64}$/.test(h)),reason)
-  return questionShape(question,stem)
+  const result=questionShape(question,stem)
+  requireThat(question.format!=='choice-v1' || question.provenance?.kind!=='unknown','请核实来源类别后再托管',400)
+  return result
 }
 
 // 仅做题型与内容检查，不能替代独立审核。复审前和交付时共用同一字段边界。
@@ -184,6 +214,10 @@ export function questionShape(question:Question,stem:string):Choice|MultiBlank|S
   const annotated=Object.hasOwn(question,'answer_explanation') || Object.hasOwn(question,'explanation')
   const printed=Object.hasOwn(question,'printed_answer_digest')
   const notes=annotated ? ['explanation','answer_explanation',...(printed?['printed_answer_digest']:[])] : []
+  if(Object.hasOwn(question,'provenance')){
+    validateProvenance(question.provenance)
+    notes.push('provenance')
+  }
   const illustrated=Object.hasOwn(question,'stem_image')
   const scoped=Object.hasOwn(question,'source_topic_path')
   if(scoped) {

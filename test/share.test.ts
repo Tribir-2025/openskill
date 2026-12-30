@@ -5,7 +5,7 @@ import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {digest} from '../src/db.ts'
-import {projectRecord} from '../src/datasets/hosting.ts'
+import {projectRecord,questionShape} from '../src/datasets/hosting.ts'
 import {validatePublic} from '../src/registry/validation.ts'
 import {run} from '../.agents/skills/skillplus/scripts/skillplus.ts'
 import {pack} from '../.agents/skills/skillplus/scripts/share.ts'
@@ -21,7 +21,7 @@ test('从已有库回执离线打包，草稿引用合并摘要，仅写增量�
   const dir=await mkdtemp(join(tmpdir(),'dataset-append-'))
   t.after(()=>rm(dir,{recursive:true,force:true}))
   const dataset=withRows(single).dataset!
-  const base={id:'d185f6f5-d9e8-493d-943b-29de15aaec25',dataset,source_digest:digest(dataset)}
+  const base={id:'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replaceAll('x','c'),dataset,source_digest:digest(dataset)}
   const rows=Array.from({length:150},(_,i)=>({...single,uid:'new-'+i,content:'比较分数'+i+'甲'.repeat(1400)}))
   const source={...brief,data:{...brief.data,data_version:'2',records:rows}}
   const input=join(dir,'source.json'),file=join(dir,'base.json')
@@ -104,6 +104,26 @@ const single={uid:'fraction-2',scope:'分数',content:'比较二分之一和三�
 const multiple={scope:'分数',content:'哪些数大于 1/3？',question:{...choice,locator:'第 3 页第 3 题',
   type:'multiple_choice',options:[{id:'A',text:'1/2'},{id:'B',text:'3/4'},{id:'C',text:'1/5'}],correct_ids:['A','B']}}
 const withRows=(...records:unknown[])=>pack({...brief,data:{...brief.data,records}})
+
+test('打包单选与多选时保留原解析和独立详解，服务端投影及草稿不含答案',()=>{
+  for(const [r,answer] of [[single,'A. 1/2 更大'],[multiple,'AB']] as const){
+    const explanation='比较分数时先通分。'
+    const detail={status:'ready',version:1,original_answer:answer,original_explanation:explanation,
+      markdown:'**过程**\n\n将二分之一和三分之一通分到六分之三和六分之二，再比较分子。'}
+    const question={...r.question,explanation,answer_explanation:detail}
+    const {dataset,draft}=withRows({...r,question})
+    const saved=dataset!.records[0].question!
+    assert.deepEqual(saved,question)
+    assert.equal(draft.manifest.datasets[0].source_digest,digest(dataset))
+    const visible=questionShape(saved as Parameters<typeof questionShape>[0],r.content)
+    assert.doesNotMatch(JSON.stringify([draft,visible]),/original_answer|correct_ids|explanation|比较分数时先通分|通分到六分之三/)
+    for(const change of [{status:'pending'},{version:2},{original_answer:'C'},{original_explanation:'原解有误'},
+      {markdown:explanation},{markdown:answer},{markdown:'待补充'},{markdown:'请看 /home/user/file.pdf'},
+      {markdown:'详细过程\nhttps://example.test'},{markdown:r.content},{verified:true}])
+      assert.throws(()=>withRows({...r,question:{...question,answer_explanation:{...detail,...change}}}))
+    assert.throws(()=>withRows({...r,question:{...r.question,answer_explanation:detail}}))
+  }
+})
 
 test('混合普通记录与单多选题仅写私库，托管仍需逐题独审，交付不含答案或证据',async()=>{
   const result=withRows(brief.data.records[0],single,multiple)

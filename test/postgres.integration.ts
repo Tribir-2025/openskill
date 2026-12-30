@@ -1,3 +1,5 @@
+import {contend,interrupt} from '../examples/faults.ts'
+import {stores} from '../examples/load.ts'
 import {channel} from '../src/integration.ts'
 import {direct,fixtureRole,loginArgs,newRole} from './postgres-roles.ts'
 import {sample} from './standalone.ts'
@@ -14,6 +16,27 @@ import {runTask} from '../src/tasks/worker.ts'
 import { commerce } from '../src/commerce/order.ts'
 import {administration} from '../src/rights/administration.ts'
 import { trials } from '../src/datasets/trial.ts'
+
+async function sharedRead(first:Pool,second:Pool){
+  const {scope}=await import('../src/context/operations.ts')
+  const {registry}=await import('../src/context/store.ts')
+  const actor=scope({id:digest('owner'),client:'web',role:'author',
+    permissions:['library:read','library:write'],expires:Date.now()+60000},{})
+  const options={scanner:async()=>({engine:'synthetic',status:'clean' as const})}
+  const source={kind:'document',id:'concurrent',version:'one'}
+  const ref=digest([actor.id,source.kind,source.id,source.version])
+  const read=(db:import('../src/db.ts').Connection)=>registry(db,actor,'source.get',{...source,section:'note'},options)
+  await transaction(first,db=>registry(db,actor,'source.put',{...source,content:{note:'Public example.'}},options))
+  await transaction(first,async db=>{
+    await read(db)
+    // A reader can share this policy. No writer may overtake it.
+    await transaction(second,peer=>peer.query('SELECT ref FROM context_policy WHERE ref=$1 FOR SHARE NOWAIT',[ref]))
+    await assert.rejects(transaction(second,peer=>peer.query(
+      'SELECT ref FROM context_policy WHERE ref=$1 FOR UPDATE NOWAIT',[ref])),{code:'55P03'})
+  })
+  await transaction(second,db=>registry(db,actor,'source.manage',{...source,action:'revoke'},options))
+  await assert.rejects(transaction(first,read),/source_unavailable/)
+}
 
 const live=process.argv[2]==='--clamd'
 const path=process.argv[3]
@@ -103,6 +126,18 @@ if (process.env.PGDATABASE === 'openskill_test') test('PostgreSQL 独立连接�
   exec('SET search_path TO '+schema+';\n'+upgrade+'\n'+upgrade)
   let at = 1700000000000
   const runtime=createRuntime(role)
+  if(direct(role)){
+    process.env.OPENSKILL_TEST_SCHEMA=schema
+    const pair=stores()
+    try{await contend(pair.map(s=>s.pool));await interrupt();await sharedRead(pair[0].pool,pair[1].pool)}
+    finally{
+      delete process.env.OPENSKILL_TEST_SCHEMA
+      for(const s of pair){
+        if('end' in s.pool)await s.pool.end()
+        s.sqlite.close()
+      }
+    }
+  }else await contend([runtime,asRole(role)],1)
   const api=httpService(runtime,()=>at)
   const trusted=service(pool,()=>at)
   const trial=trials(runtime,()=>at)

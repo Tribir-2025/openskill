@@ -40,6 +40,7 @@ node scripts/skillplus.ts download teacher.math --origin https://catalog.example
 | --- | --- |
 | 发现技能 | 按渠道、应用和用途浏览目录，定位版本并校验下载摘要 |
 | 发布作品 | 保存私有草稿，独立提审技能与数据集，扫描、审核、发布和撤回 |
+| 代办原库 | 按[受信审批](OPERATIONS.md#为已托管原库登记应用作者)核对限定题库，管理员可用 SkillPlus 恢复原件和追加私有版本 |
 | 访问数据 | 将授权绑定到指定身份、任务、版本和范围，读取时重新核验 |
 | 异步任务 | 提交任务、查询进度、取消执行和核对交付回执 |
 | 接入 Agent | 使用 REST 或 MCP 查询目录、获取技能并调用已授权的操作 |
@@ -111,6 +112,14 @@ curl -fsS 'http://127.0.0.1:8780/v1/catalog?channel=public&app=web&purpose=learn
 
 Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工具时只接受 config.json 中指定的发布者，默认使用 OpenSkill。可用只读挂载提供本地设置。
 
+受信应用可用 SkillPlus 的 `Signer.sign` 在 `app_session` 票据内声明 `association: "application-v1"`，通过 `Client.login` 核对本次应用身份。确认时回执包含同名字段。按应用和稳定主体自动关联，无需注册独立账号。`linked` 仍仅代表独立账号已绑定。已有绑定失效、解绑或代次不符时不能自动恢复。应用身份不授予私有读写、发布、审批或购买权限。
+
+需要展示题库时，签名查询和续页使用 `access: "application-v2"`。沿用原验权，额外返回 `bank_name`（优先采用当前库版本的已审名称，未命名时用技能名与清单内题库序号，多范围再标注范围序号）和 `question_count`（仅本次授权范围题数）。两字段只用于展示，不随绑定提交，不交付原题。旧模式回包不变。SkillPlus Python 宿主透传原签名请求，个人 CLI 不使用该应用选库接口，无需更换客户端包。
+
+在服务端部署配置 `application.json` 的 `integration.datasetNames` 下按库号和数据版本维护名称，例如 `{"example-bank":{"v1":"分数比较和加法"}}`。仅填写可向该库获授权用户公开的单行名称，长度不超过 128。重启后签名选库和已授权技能资源目录使用相同的名称。名称不影响数据摘要、发布清单、授权或原题。新版本须独立核对，部署专属信息不提交到公开仓库。
+
+通过 `Client.grants` 在原查询及其签名摘要中包含 `access: "application-v1"`，续页保持同一模式。除本人的任务授权外，服务按应用、渠道、用途及当前获审版本返回已冻结的公开免费章节。仅这类条目有 `public_free: true`，只用于预选，提交时移除。范围受限、私有、收费或启用七天模式的库仍需独立授权。绑定和交付重新核对。旧调用参数、个人 CLI 以及公开目录行为不变。请先升级服务再启用新请求。
+
 开发与发布检查需要 Python 3.11+ 的标准库。每次推送和拉取请求都会运行 `node package-skillplus.ts --check`。检查对照已提交的技能源码、ZIP 和 SHA-256，验证客户端与服务端的目录、下载、宿主路径和绑定契约。发布时 `--release` 还会确认当前提交是远端 main。两个检查均只读。接口变更需同时完成整套测试和真实宿主联验。
 
 ## 仓库权限
@@ -123,13 +132,13 @@ Python 宿主通过 Catalog 的 channel 参数选择渠道。SkillPlus 借用工
 
 SkillPlus 可从文字任务、个人库中指定版本的 SKILL.md 或结构化规则，结合选定文档与只读快照生成私有包。通过 MCP 锁定并校验后，可分别交给本机授权文本宿主或数值规则解释器。数值模式按公式计算，无法解释正文。未配置文本宿主时仍可私存，文本任务返回未执行。参阅[个人操作](.agents/skills/skillplus/SKILL.md#私有上下文包-v2)和[字段说明](.agents/skills/skillplus/references/host.md#私有上下文接口)。
 
-在已安装冻结依赖的项目根目录运行以下命令。示例仅使用合成身份、内存 SQLite 和临时回环端口。勿将示例服务暴露给其他用户。
+在已安装冻结依赖的项目根目录运行以下命令。示例仅使用合成身份、内存 SQLite 和临时回环端口。示例扫描器为合成替身，个人原件走 scanOne。真实服务使用独立的本地扫描引擎。勿将示例服务暴露给其他用户。
 
 ```sh
 node examples/context.ts
 node examples/context.ts serve
 node examples/text.ts
-node --test test/bundles.test.ts test/text-context.test.ts test/skillplus-contract.test.ts
+node --test test/bundles.test.ts test/text-context.test.ts test/context-operations.test.ts test/skillplus-contract.test.ts
 node examples/legacy.ts
 ```
 
@@ -138,5 +147,9 @@ node examples/legacy.ts
 第三条命令将两个普通文本技能存入个人库，按精确版本接入并比较。示例宿主 examples/table-host.mjs 只支持限定语法的列选择、排序、计数和文字替换，不具备通用语言推理能力。它只从标准输入读取一份 JSON，输出含 text 或 unsupported 的 JSON。运行示例需 Node 26。为 buildApp 的 textHost 注入 src/context/text.ts 中的 isolatedHost，入口必须是管理员已审核、只读的本地单文件模块。每次调用为独立进程，禁止联网、写文件和启动子进程。接已有宿主时实现 TextHost.complete(request, signal)，为固定的离线引擎、版本和参数配置唯一 id，遵守取消信号。直接适配器属于可信服务代码，须另行隔离，不能将输入或材料传出，也不接收上传脚本。宿主输入只有原指令、来源、问题、用户输入和材料。计划绑定宿主，答案由评分端保管。报告的 accuracy、coverage 分母均为计划数，executedAccuracy 仅以有证据的已执行次数为分母，分母为零时返回 null。
 
 自定义合成实验可用 `node examples/context.ts compare 文件.json`。文件含 config（见 examples/context.ts 的 example）、cases、attempts 和按 caseId 索引的 answers。评分器单独持有 answers，仅向服务提交题目和输入。计划固定双版本、题集摘要、主体、运行器和时限。逐题交替运行，总分母含缺证和错误。服务计时从租约取包开始，到交付复核结束。工具计时含授权，冷下载单列。拒绝与超时单报，不计成功。结果与题目可能含敏感信息，只在获准环境留存。
+
+本地推理可用 `node examples/model.ts 模型配置.json` 比较私库原件与直接指令，用 `node examples/semantic.ts 编码器配置.json` 比较关键词、概念扩展和向量检索。两者需要管理员预置且校验过的离线组件。详见[配置和演练](OPERATIONS.md#私有上下文运行保障)。
+
+评分端可用 score 第五参数设置 minimumDelta、minimumCoverage、minimumAccuracy、match(actual, expected, caseId) 或以运行号索引的 reviews（accepted 与 note）。先核对服务记录、计划槽、工具参数和引用。缺证不可人工加分。每版 unexecuted 为 total 减 executed，reasons 逐因对账。JSON.stringify(report) 可导出包含逐次记录、版本差异、时延与计量的报告，须按原材料的授权边界保护。用量缺报为 null。答案与人工意见只留在评分端。
 
 升级需先应用同版 src/schema.sql 与 src/runtime-grants.sql，服务部署还需只读提供 SkillPlus 的 scripts 目录。context_object 保存不可变版本，context_policy 单独控制授权。context_plan、context_lease 与 context_event 记录计划、取包、工具摘要和结果。每个执行使用一次性租约，进程异常退出后缺失结果不计分，复测请开新计划。运行前核对日志留存与本机并发资源预算。公开发布与私有执行相互独立。

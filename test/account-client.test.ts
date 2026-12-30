@@ -13,6 +13,9 @@ import {database} from './database.ts'
 import {sample} from './standalone.ts'
 import {digest} from '../src/db.ts'
 
+// Fixed UUIDv4 layouts for synthetic dataset and delivery fixtures.
+const syntheticDatasetId='xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replaceAll('x','c')
+const syntheticDeliveryId='xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replaceAll('x','d')
 const origin='https://store.example',issuer='https://login.example/realm',subject='author'
 const config={issuer,audience:origin,agentClients:['skillplus'],reviewClient:'control',mfa:'2',clientId:'api'}
 const now=1800000000
@@ -40,7 +43,7 @@ test('本人普通会话缺少数据库授权时给出对应步骤，拒绝后�
   const {send,requests,close}=fixture()
   t.after(close)
   const api=session(origin,send,{origin,access_token:'test-data'})
-  const id='d185f6f5-d9e8-493d-943b-29de15aaec25'
+  const id=syntheticDatasetId
   for(const op of [()=>api.datasets(),()=>api.data(id),()=>api.saveData({}),()=>api.submitData(id,'a'.repeat(64)),
     ()=>api.withdrawData(id)]){
     await assert.rejects(op(),e=>{
@@ -100,6 +103,8 @@ test('游客本地拦截所有上传和提审，返回当前服务登录链接�
     await assert.rejects(run([...args,'--origin',origin],send),error=>{
       assert.ok(error instanceof AccountError)
       assert.match(error.message,/注册或登录/)
+      assert.match(error.message,/受信应用.*无需.*注册/)
+      assert.match(error.message,/已有.*原账号.*关联/)
       assert.ok(error.message.includes(origin+'/login'))
       assert.match(error.message,/如未开放.*联系管理员.*下载/)
       assert.match(error.message,/返回 Agent/)
@@ -183,7 +188,7 @@ test('已授权客户端可保存和多次取回私有版本，不把凭据发�
   assert.ok(!JSON.stringify(api).includes('test-data'))
 })
 test('取回接近上传上限的本人数据时允许包含额外审核信息',async()=>{
-  const id='d185f6f5-d9e8-493d-943b-29de15aaec25'
+  const id=syntheticDatasetId
   const dataset={database_id:'db',data_version:'v1',author:'me',records:[{uid:'u',scope:'s',content:'a'.repeat(261950)}]}
   assert.ok(Buffer.byteLength(JSON.stringify(dataset))<262144)
   const api=session(origin,async()=>Response.json({id,dataset,source_digest:digest(dataset),reviews:[{reason:'a'.repeat(512)}]}),
@@ -193,6 +198,34 @@ test('取回接近上传上限的本人数据时允许包含额外审核信息',
     {origin,access_token:'author'})
   await assert.rejects(unsafe.data(id),/凭据/)
 })
+test('设备码申请被拒时按原因指引，不展示服务端原文、不轮询或降低申请权限',async()=>{
+  for(const [status,error,hint] of [
+    [400,'invalid_scope',/管理员.*授权范围/],
+    [401,'invalid_client',/管理员.*客户端/],
+    [400,'unauthorized_client',/管理员.*客户端/],
+    [400,'invalid_request',/管理员.*设备授权/],
+    [429,'slow_down',/稍后重试/],
+    [503,'temporarily_unavailable',/稍后重试/],
+    [403,'opaque-example',/管理员.*设备授权/],
+    [200,'invalid_scope',/管理员.*授权范围/]
+  ] as const){
+    const calls:string[]=[]
+    const send:typeof fetch=async url=>{
+      calls.push(String(url))
+      if(String(url)===origin+'/v1/account/login')return Response.json({issuer,client_id:'skillplus',login_url:origin+'/login'})
+      return Response.json({error,error_description:'private-detail',user_code:'TEST',device_code:'private-code',
+        verification_uri:issuer+'/device',expires_in:60},{status})
+    }
+    await assert.rejects(deviceLogin(origin,send,()=>assert.fail('不应展示设备码'),async()=>assert.fail('不应轮询'),true,true),e=>{
+      assert.ok(e instanceof AccountError)
+      assert.match(e.message,hint)
+      assert.doesNotMatch(e.message,/验证码|核对设备授权地址|private-|opaque-|TEST|https?:|invalid_|unauthorized_/)
+      return true
+    })
+    assert.deepEqual(calls,[origin+'/v1/account/login',issuer+'/protocol/openid-connect/auth/device'])
+  }
+})
+
 test('设备授权只展示核验地址和用户码，遵循轮询减速，拒绝跳转到仿冒网址',async()=>{
   const output:string[]=[],delays:number[]=[]
   let polls=0,evil=false
@@ -219,7 +252,8 @@ test('设备授权只展示核验地址和用户码，遵循轮询减速，拒�
   assert.equal(credentials.access_token,'test-data')
   assert.deepEqual(Object.keys(credentials).sort(),['access_token','origin'])
   assert.ok(output.join('').includes(issuer+'/device') && output.join('').includes('ABCD-EFGH'))
-  assert.doesNotMatch(output.join(''),/private-code|test-data|discard/)
+  assert.doesNotMatch(output.join(''),/private-code|test-data|discard|如无账号请先注册/)
+  assert.match(output.join(''),/受信应用.*无需.*注册/)
   evil=true
   await assert.rejects(login(),/授权地址/)
   assert.equal(polls,3)
@@ -229,7 +263,7 @@ const inspect={app:'web',channel:'public',purpose:'learn',skill_id:'math',versio
   package_digest:'a'.repeat(64),manifest_digest:'b'.repeat(64),database_id:'fractions'}
 const reading={...inspect,scope:'分数',operation:'request-1',uid:'item-1',limit:1,format:'choice-v1'}
 const preview={status:'available',database_id:'fractions',scopes:['分数'],expires_at:null,free:false}
-const page={status:'available',database_id:'fractions',delivery_id:'e8ad97e0-31ec-4eed-900a-ac7804c29a38',
+const page={status:'available',database_id:'fractions',delivery_id:syntheticDeliveryId,
   items:[{uid:'item-1',content:'比较大小'}],next_cursor:null,expires_at:1800604800000}
 
 async function privateHome(t:TestContext) {
@@ -405,6 +439,7 @@ test('游客过期只给可信的注册登录与回原应用确认价格指引�
         assert.ok(error.includes(origin+'/login'))
         assert.match(error,/注册.*登录/)
         assert.match(error,/第三方账号/)
+        assert.match(error,/受信应用.*无需.*注册/)
         assert.match(error,/不.*合并/)
         assert.match(error,/原应用.*(价格|报价)/)
       }else{
@@ -420,7 +455,7 @@ test('游客过期只给可信的注册登录与回原应用确认价格指引�
 })
 
 test('本人整卷读回允许审核信息，列表和其他接口保持原限额',async()=>{
-  const id='d185f6f5-d9e8-493d-943b-29de15aaec25'
+  const id=syntheticDatasetId
   const dataset={database_id:'db',data_version:'v1',author:'me',records:[{uid:'u',content:'a'.repeat(2*1024*1024-160)}]}
   const body={dataset,reviews:[{reason:'核对'.repeat(255)}]}
   const api=session(origin,async()=>Response.json(body),{origin,access_token:'author'})

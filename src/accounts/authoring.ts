@@ -1,7 +1,11 @@
 import {randomUUID} from 'node:crypto'
 import {digest,requireThat,transaction,type Connection,type Pool} from '../db.ts'
 import {authenticate,permit,type Accounts,type Actor} from './authorization.ts'
-import {identify} from './identity.ts'
+import {identify,lockIdentity} from './identity.ts'
+import {approvedArchive,type ArchiveGrant} from './archive.ts'
+import type {Dataset} from '../datasets/hosting.ts'
+import type {Trust} from './tickets.ts'
+import {chargeUpload,scope,type Options} from '../context/operations.ts'
 import {report} from '../registry/scanner.ts'
 import type {Router,Request,Auth} from '../routes.ts'
 import type {Manifest,Scope} from '../registry/version.ts'
@@ -173,48 +177,114 @@ export function page(rows:Row[],convert:(r:Row)=>Row) {
 }
 
 import {gate} from '../data-policy.ts'
-export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
+async function checkAdmin(db:Connection,user:Actor) {
+  const {rows}=await db.query('SELECT principal_id FROM authoring_admin WHERE principal_id=$1 AND active=1 FOR SHARE',[user.id])
+  requireThat(user.role==='admin' && rows.length===1,'请核对代办管理员登记')
+}
+
+export async function independentReviewer(db:Connection,id:string,reviewer:string) {
+  const {rows}=await db.query("SELECT id FROM delegated_action WHERE private_id=$1 AND operator_id=$2 AND action IN ('skill.save','dataset.save','dataset.commit') LIMIT 1",[id,reviewer])
+  requireThat(!rows.length,'请由未经办此版本的其他管理员审核')
+}
+
+type Work=(db:Connection,user:Actor,req:Request,operator?:string,grant?:ArchiveGrant,dataset?:Dataset)=>Promise<unknown>
+export function createAccess(pool:Pool,accounts:Accounts|undefined,clock:()=>number,trust?:Trust,strict?:Options) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
-  return (permission:string,work:(db:Connection,user:Actor,req:Request)=>Promise<unknown>)=>async(req:Request)=>{
+  return (permission:string,work:Work,delegated?:string)=>async(req:Request)=>{
     const input={...req,body:structuredClone(req.body),params:structuredClone(req.params),query:structuredClone(req.query)}
+    if(delegated==='dataset.restore')input.headers={'openskill-archive-receipt':req.headers?.['openskill-archive-receipt']}
     const user=await auth(req)
     permit(user,permission,clock)
     return gate(pool).run(['account',user.id],permission.endsWith(':read')?'read':'write',()=>transaction(pool,async db=>{
       permit(user,permission,clock)
       if(permission==='review:decide')await staff(db,user)
-      const result=await work(db,user,input)
+      if(user.role==='admin')await checkAdmin(db,user)
+      if(!delegated){
+        const result=await work(db,user,input)
+        permit(user,permission,clock)
+        return result
+      }
+      permit(user,'authoring:delegate',clock)
+      let owner=input.params.owner
+      let grant:ArchiveGrant|undefined
+      let dataset:Dataset|undefined
+      if(input.params.grant!==undefined){
+        requireThat(user.role==='admin'&&accounts?.config,invalid)
+        const verified=await approvedArchive(db,accounts.config.issuer,user.id,input.params.grant,trust)
+        grant=verified.grant
+        dataset=verified.dataset
+        owner=grant.owner_id
+        if(strict)requireThat(scope(user,strict).same(owner),'access_denied')
+      }else{
+        requireThat(typeof owner==='string' && /^[0-9a-f]{64}$/.test(owner),'请核对目标作者的主体标识',400)
+        requireThat(owner!==user.id,'个人作品请使用本人入口')
+        if(strict)requireThat(scope(user,strict).same(owner),'access_denied')
+        // 原应用的历史摘要不是本站个人身份。即使审批失效也不能切回个人代办通道。
+        await lockIdentity(db,owner)
+        const legacy=await db.query('SELECT 1 FROM dataset_archive_grant WHERE historical_owner=$1 OR grant_id=$1 LIMIT 1 FOR SHARE',[owner])
+        requireThat(!legacy.rows.length,'请使用原库的受信登记编号')
+      }
+      // 仅下方显式注册的私库操作可选作者，鉴权、限流、留痕始终使用经办人。
+      const action=delegated==='dataset.append'?String((input.body as Row)?.action):''
+      if(delegated==='dataset.append')requireThat(typeof (input.body as Row)?.action==='string' && ['part','status','commit','cancel'].includes(action),'仅允许追加或取消本人代办的增量')
+      const result=await work(db,{...user,id:owner},input,user.id,grant,dataset) as Row
+      const operation=delegated==='dataset.restore'?(result.saved?'dataset.save':'dataset.inspect'):delegated
+      const saved=result.saved as Row|undefined
+      const privateId=saved?.id??result.id??input.params.id??null
+      await db.query(`INSERT INTO delegated_action(id,operator_id,owner_id,client,action,private_id,acted_at,archive_grant)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,[randomUUID(),user.id,owner,user.client,
+          action?'dataset.'+action:operation,privateId===null?null:String(privateId),clock(),input.params.grant??null])
       permit(user,permission,clock)
       return result
     }))
   }
 }
 
-export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number) {
+export function privateRoutes(app:Router,access:ReturnType<typeof createAccess>) {
+  return (method:'get'|'post',path:string,permission:string,action:string,work:Work)=>{
+    app[method]('/v1/me/'+path,access(permission,work))
+    app[method]('/v1/admin/owners/:owner/'+path,access(permission,work,action))
+    if(['dataset.read','dataset.list','dataset.append'].includes(action))
+      app[method]('/v1/admin/archives/:grant/'+path,access(permission,work,action))
+  }
+}
+
+export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,clock:()=>number,strict?:Options) {
   const auth=(req:Request)=>authenticate(req.headers?.authorization,accounts,clock)
-  const access=createAccess(pool,accounts,clock)
+  const access=createAccess(pool,accounts,clock,undefined,strict)
   app.get('/v1/account',async req=>{
     const user=await auth(req)
+    if(user.role==='admin')await transaction(pool,async db=>{
+      await checkAdmin(db,user)
+      permit(user,'authoring:delegate',clock)
+    })
     if(user.role==='reviewer')await transaction(pool,async db=>{
       await staff(db,user)
       permit(user,'review:decide',clock)
     })
     return {id:user.id,role:user.role,permissions:user.permissions}
   })
-  app.post('/v1/me/skills',access('library:write',(db,u,r)=>savePrivateSkill(db,u,r.body,clock())))
-  app.get('/v1/me/skills',access('library:read',async(db,u,r)=>{
+  const library=privateRoutes(app,access)
+  library('post','skills','library:write','skill.save',async(db,u,r)=>{
+    const saved=await savePrivateSkill(db,u,r.body,clock())
+    if(strict)await chargeUpload(db,u,strict,saved.id,r.body)
+    return saved
+  })
+  library('get','skills','library:read','skill.list',async(db,u,r)=>{
     const {rows}=await db.query('SELECT * FROM private_skill WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT 26',
       [u.id,after(r.query)])
     return page(rows,summary)
-  }))
-  app.get('/v1/me/skills/:id',access('library:read',async(db,u,r)=>{
+  })
+  library('get','skills/:id','library:read','skill.read',async(db,u,r)=>{
     const row=await mine(db,u,r.params.id)
     const {rows}=await db.query(`SELECT id,channel,app,purpose,state,reason,decided_at FROM publication_review
       WHERE private_id=$1 ORDER BY submitted_at DESC,id LIMIT 25`,[r.params.id])
     const manifest=checked(row)
     if(await isolated(db,manifest))return {id:row.id,skill_id:row.skill_id,version:row.version,
       manifest_digest:row.manifest_digest,isolated:true,reviews:rows}
+    if(strict && !(row.scan==='clean' && row.engine && report(row)===row.scan_digest))return summary(row)
     return {...summary(row),manifest,archive:row.archive,reviews:rows}
-  }))
+  })
   app.post('/v1/me/skills/:id/submit',access('publication:submit',(db,u,r)=>submit(db,u,r.params.id,r.body,clock)))
   app.post('/v1/me/reviews/:id/withdraw',access('publication:submit',async(db,u,r)=>{
     const {rows}=await db.query(`UPDATE publication_review SET state='withdrawn',decided_at=$1 WHERE id=$2
@@ -226,12 +296,15 @@ export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,cl
   app.get('/v1/admin/reviews',access('review:decide',async(db,u,r)=>{
     const {rows}=await db.query(`SELECT a.id,a.channel,a.app,a.purpose,a.submitted_at,s.skill_id,s.version
       FROM publication_review a JOIN private_skill s ON s.id=a.private_id
-      WHERE a.state='pending' AND s.owner_id<>$1 AND a.id>$2 ORDER BY a.id LIMIT 26`,[u.id,after(r.query)])
+      WHERE a.state='pending' AND s.owner_id<>$1
+        AND NOT EXISTS (SELECT 1 FROM delegated_action x WHERE x.private_id=s.id AND x.operator_id=$1 AND x.action='skill.save')
+        AND a.id>$2 ORDER BY a.id LIMIT 26`,[u.id,after(r.query)])
     return page(rows,row=>row)
   }))
   app.get('/v1/admin/reviews/:id',access('review:decide',async(db,u,r)=>{
     const data=await review(db,r.params.id)
     requireThat(data.owner_id!==u.id,'请由其他管理员审核')
+    await independentReviewer(db,String(data.review.private_id),u.id)
     if(await isolated(db,data.manifest))return {isolated:true,
       review:{id:data.review.id,review_digest:data.review.review_digest}}
     return data
@@ -245,6 +318,7 @@ export function authorRoutes(app:Router,pool:Pool,accounts:Accounts|undefined,cl
     const {id}=r.params
     const {review:a,manifest:m,owner_id}=await review(db,id)
     requireThat(owner_id!==u.id,'请由其他管理员审核')
+    await independentReviewer(db,String(a.private_id),u.id)
     if(decision==='approve')await validateListing(db,owner_id,m)
     requireThat(a.review_digest===review_digest,'审核内容已变，请重新核实',409)
     const state=decision==='approve'?'approved':'rejected'
